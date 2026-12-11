@@ -1,0 +1,605 @@
+/**
+ * VoXසිංහල by kxcore — Sinhala Unicode <-> FM Legacy Font Converter & Dual-Script Detector
+ * Supports FM Basuru, FM Abhaya, FM Malithi, FM Bindumathi, FM Derana, FM Gemunu, etc.
+ * Also provides mixed-script segmentation so English words in Sinhala/Tamil captions
+ * are automatically isolated and rendered in the dedicated English font.
+ */
+(function (root) {
+  var FM_RULES = [
+    // Zero-width joiner clusters (Yansaya, Rakaransaya, Ksha, Repaya)
+    [/ක්‍ෂ්‍යෝ/g, "fCIHda"],
+    [/ක්‍ෂ්‍යො/g, "fCIHd"],
+    [/ක්‍ෂ්‍යෙ/g, "fCIH"],
+    [/ක්‍ෂ්‍රෝ/g, "fCI%da"],
+    [/ක්‍ෂෝ/g, "fCIda"],
+    [/ක්‍ෂො/g, "fCId"],
+    [/ක්‍ෂේ/g, "fCIa"],
+    [/ක්‍ෂෙ/g, "fCI"],
+    [/ක්‍ෂ/g, "CI"],
+    [/ක්ෂ/g, "CI"],
+
+    // Compound Yansaya + O / Oo / E
+    [/ෂ්‍යෝ/g, "fIHda"],
+    [/ඡ්‍යෝ/g, "fPHda"],
+    [/ඪ්‍යෝ/g, "fVHda"],
+    [/ඝ්‍යෝ/g, "f>Hda"],
+    [/ඛ්‍යෝ/g, "fLHda"],
+    [/ළ්‍යෝ/g, "f<Hda"],
+    [/ඵ්‍යෝ/g, "fMHda"],
+    [/ඨ්‍යෝ/g, "fGHda"],
+    [/ශ්‍යෝ/g, "fYHda"],
+    [/බ්‍යෝ/g, "fnHda"],
+    [/ච්‍යෝ/g, "fpHda"],
+    [/ඩ්‍යෝ/g, "fvHda"],
+    [/ෆ්‍යෝ/g, "f*Hda"],
+    [/ග්‍යෝ/g, "f.Hda"],
+    [/ජ්‍යෝ/g, "fcHda"],
+    [/ක්‍යෝ/g, "flHda"],
+    [/ල්‍යෝ/g, "f,Hda"],
+    [/ම්‍යෝ/g, "fuHda"],
+    [/න්‍යෝ/g, "fkHda"],
+    [/ප්‍යෝ/g, "fmHda"],
+    [/ද්‍යෝ/g, "foHda"],
+    [/ස්‍යෝ/g, "fiHda"],
+    [/ට්‍යෝ/g, "fgHda"],
+    [/ව්‍යෝ/g, "fjHda"],
+    [/ත්‍යෝ/g, "f;Hda"],
+    [/භ්‍යෝ/g, "fNHda"],
+    [/ධ්‍යෝ/g, "fOHda"],
+    [/ථ්‍යෝ/g, "f:Hda"],
+
+    [/ෂ්‍යො/g, "fIHd"],
+    [/ශ්‍යො/g, "fYHd"],
+    [/ඛ්‍යො/g, "fLHd"],
+    [/බ්‍යො/g, "fnHd"],
+    [/ව්‍යො/g, "fjHd"],
+    [/ඩ්‍යො/g, "fvHd"],
+    [/ෆ්‍යො/g, "f*Hd"],
+    [/ග්‍යො/g, "f.Hd"],
+    [/ජ්‍යො/g, "fcHd"],
+    [/ක්‍යො/g, "flHd"],
+    [/ම්‍යො/g, "fuHd"],
+    [/ප්‍යො/g, "fmHd"],
+    [/ද්‍යො/g, "foHd"],
+    [/ස්‍යො/g, "fiHd"],
+    [/ට්‍යො/g, "fgHd"],
+    [/ත්‍යො/g, "f;Hd"],
+    [/භ්‍යො/g, "fNHd"],
+    [/ධ්‍යො/g, "fOHd"],
+    [/ථ්‍යො/g, "f:Hd"],
+
+    [/ෂ්‍යෙ/g, "fIH"],
+    [/ඡ්‍යෙ/g, "fPH"],
+    [/ළ්‍යෙ/g, "f<H"],
+    [/ණ්‍යෙ/g, "fKH"],
+    [/ච්‍යෙ/g, "fpH"],
+    [/ල්‍යෙ/g, "f,H"],
+    [/න්‍යෙ/g, "fkH"],
+    [/ශ්‍යෙ/g, "fYH"],
+    [/ඛ්‍යෙ/g, "fLH"],
+    [/බ්‍යෙ/g, "fnH"],
+    [/ඩ්‍යෙ/g, "fvH"],
+    [/ෆ්‍යෙ/g, "f*H"],
+    [/ග්‍යෙ/g, "f.H"],
+    [/ජ්‍යෙ/g, "fcH"],
+    [/ක්‍යෙ/g, "flH"],
+    [/ම්‍යෙ/g, "fuH"],
+    [/ප්‍යෙ/g, "fmH"],
+    [/ද්‍යෙ/g, "foH"],
+    [/ස්‍යෙ/g, "fiH"],
+    [/ට්‍යෙ/g, "fgH"],
+    [/ව්‍යෙ/g, "fjH"],
+    [/ත්‍යෙ/g, "f;H"],
+    [/භ්‍යෙ/g, "fNH"],
+    [/ධ්‍යෙ/g, "fOH"],
+    [/ථ්‍යෙ/g, "f:H"],
+
+    // Rakaransaya + Vowel combinations
+    [/ශ්‍රී/g, "Y%S"],
+    [/ප්‍රෞ/g, "fm%!"],
+    [/ෂ්‍රෝ/g, "fI%da"],
+    [/ඝ්‍රෝ/g, "f>%da"],
+    [/ශ්‍රෝ/g, "fY%da"],
+    [/බ්‍රෝ/g, "fn%da"],
+    [/ඩ්‍රෝ/g, "fv%da"],
+    [/ෆ්‍රෝ/g, "f*%da"],
+    [/ග්‍රෝ/g, "f.%da"],
+    [/ක්‍රෝ/g, "fl%da"],
+    [/ප්‍රෝ/g, "fm%da"],
+    [/ද්‍රෝ/g, "føda"],
+    [/ස්‍රෝ/g, "fi%da"],
+    [/ට්‍රෝ/g, "fg%da"],
+    [/ත්‍රෝ/g, "f;%da"],
+
+    [/ශ්‍රො/g, "fY%d"],
+    [/ඩ්‍රො/g, "fv%d"],
+    [/ෆ්‍රො/g, "f*%d"],
+    [/ග්‍රො/g, "f.%d"],
+    [/ක්‍රො/g, "fl%d"],
+    [/ප්‍රො/g, "fm%d"],
+    [/ද්‍රො/g, "fød"],
+    [/ස්‍රො/g, "fi%d"],
+    [/ට්‍රො/g, "fg%d"],
+    [/ත්‍රො/g, "f;%d"],
+
+    [/ශ්‍රේ/g, "fYa%"],
+    [/බ්‍රේ/g, "fí%"],
+    [/ඩ්‍රේ/g, "fâ%"],
+    [/ෆ්‍රේ/g, "f*a%"],
+    [/ග්‍රේ/g, "f.a%"],
+    [/ක්‍රේ/g, "fla%"],
+    [/ප්‍රේ/g, "fma%"],
+    [/ද්‍රේ/g, "føa"],
+    [/ස්‍රේ/g, "fia%"],
+    [/ත්‍රේ/g, "f;a%"],
+    [/ධ්‍රේ/g, "fè%"],
+
+    [/ෂ්‍රෙ/g, "fI%"],
+    [/ශ්‍රෙ/g, "fY%"],
+    [/බ්‍රෙ/g, "fn%"],
+    [/ෆ්‍රෙ/g, "f*%"],
+    [/ග්‍රෙ/g, "f.%"],
+    [/ක්‍රෙ/g, "fl%"],
+    [/ප්‍රෙ/g, "fm%"],
+    [/ද්‍රෙ/g, "fø"],
+    [/ස්‍රෙ/g, "fi%"],
+    [/ත්‍රෙ/g, "f;%"],
+    [/භ්‍රෙ/g, "fN%"],
+    [/ධ්‍රෙ/g, "fO%"],
+
+    [/ත්‍රෛ/g, "ff;%"],
+    [/ශෛ/g, "ffY"],
+    [/චෛ/g, "ffp"],
+    [/ජෛ/g, "ffc"],
+    [/නෛ/g, "ffk"],
+    [/කෛ/g, "ffl"],
+    [/මෛ/g, "ffu"],
+    [/පෛ/g, "ffm"],
+    [/දෛ/g, "ffo"],
+    [/තෛ/g, "ff;"],
+    [/ධෛ/g, "ffO"],
+    [/වෛ/g, "ffj"],
+
+    [/්‍ය/g, "H"],
+    [/්‍ර/g, "%"],
+
+    // Au-pilla (ෞ)
+    [/ෂෞ/g, "fI!"],
+    [/ඡෞ/g, "fP!"],
+    [/ශෞ/g, "fY!"],
+    [/බෞ/g, "fn!"],
+    [/චෞ/g, "fp!"],
+    [/ඩෞ/g, "fv!"],
+    [/ෆෞ/g, "f*!"],
+    [/ගෞ/g, "f.!"],
+    [/ජෞ/g, "fc!"],
+    [/කෞ/g, "fl!"],
+    [/ලෞ/g, "f,!"],
+    [/මෞ/g, "fu!"],
+    [/නෞ/g, "fk!"],
+    [/පෞ/g, "fm!"],
+    [/දෞ/g, "fo!"],
+    [/රෞ/g, "fr!"],
+    [/සෞ/g, "fi!"],
+    [/ටෞ/g, "fg!"],
+    [/තෞ/g, "f;!"],
+    [/භෞ/g, "fN!"],
+    [/ඤෞ/g, "f[!"],
+
+    // Long O (ෝ)
+    [/ෂෝ/g, "fIda"],
+    [/ඹෝ/g, "fUda"],
+    [/ඡෝ/g, "fPda"],
+    [/ඪෝ/g, "fVda"],
+    [/ඝෝ/g, "f>da"],
+    [/ඛෝ/g, "fLda"],
+    [/ළෝ/g, "f<da"],
+    [/ඟෝ/g, "f`yda"],
+    [/ණෝ/g, "fKda"],
+    [/ඵෝ/g, "fMda"],
+    [/ඨෝ/g, "fGda"],
+    [/ඬෝ/g, "f~da"],
+    [/ශෝ/g, "fYda"],
+    [/ඥෝ/g, "f{da"],
+    [/ඳෝ/g, "f|da"],
+    [/බෝ/g, "fnda"],
+    [/චෝ/g, "fpda"],
+    [/ඩෝ/g, "fvda"],
+    [/ෆෝ/g, "f*da"],
+    [/ගෝ/g, "f.da"],
+    [/හෝ/g, "fyda"],
+    [/ජෝ/g, "fcda"],
+    [/කෝ/g, "flda"],
+    [/ලෝ/g, "f,da"],
+    [/මෝ/g, "fuda"],
+    [/නෝ/g, "fkda"],
+    [/පෝ/g, "fmda"],
+    [/දෝ/g, "foda"],
+    [/රෝ/g, "frda"],
+    [/සෝ/g, "fida"],
+    [/ටෝ/g, "fgda"],
+    [/වෝ/g, "fjda"],
+    [/තෝ/g, "f;da"],
+    [/භෝ/g, "fNda"],
+    [/යෝ/g, "fhda"],
+    [/ඤෝ/g, "f[da"],
+    [/ධෝ/g, "fOda"],
+    [/ථෝ/g, "f:da"],
+
+    // Short O (ො)
+    [/ෂො/g, "fId"],
+    [/ඹො/g, "fUd"],
+    [/ඡො/g, "fPd"],
+    [/ඪො/g, "fVd"],
+    [/ඝො/g, "f>d"],
+    [/ඛො/g, "fLd"],
+    [/ළො/g, "f<d"],
+    [/ඟො/g, "f`yd"],
+    [/ණො/g, "fKd"],
+    [/ඵො/g, "fMd"],
+    [/ඨො/g, "fGd"],
+    [/ඬො/g, "f~d"],
+    [/ශො/g, "fYd"],
+    [/ඥො/g, "f{d"],
+    [/ඳො/g, "f|d"],
+    [/බො/g, "fnd"],
+    [/චො/g, "fpd"],
+    [/ඩො/g, "fvd"],
+    [/ෆො/g, "f*d"],
+    [/ගො/g, "f.d"],
+    [/හො/g, "fyd"],
+    [/ජො/g, "fcd"],
+    [/කො/g, "fld"],
+    [/ලො/g, "f,d"],
+    [/මො/g, "fud"],
+    [/නො/g, "fkd"],
+    [/පො/g, "fmd"],
+    [/දො/g, "fod"],
+    [/රො/g, "frd"],
+    [/සො/g, "fid"],
+    [/ටො/g, "fgd"],
+    [/වො/g, "fjd"],
+    [/තො/g, "f;d"],
+    [/භො/g, "fNd"],
+    [/යො/g, "fhd"],
+    [/ඤො/g, "f[d"],
+    [/ධො/g, "fOd"],
+    [/ථො/g, "f:d"],
+
+    // Long E (ේ)
+    [/ෂේ/g, "fIa"],
+    [/ඹේ/g, "fò"],
+    [/ඡේ/g, "fþ"],
+    [/ඪේ/g, "fVa"],
+    [/ඝේ/g, "f>a"],
+    [/ඛේ/g, "fÄ"],
+    [/ළේ/g, "f<a"],
+    [/ඟේ/g, "f`ya"],
+    [/ණේ/g, "fKa"],
+    [/ඵේ/g, "fMa"],
+    [/ඨේ/g, "fGa"],
+    [/ඬේ/g, "få"],
+    [/ශේ/g, "fYa"],
+    [/ඥේ/g, "f{a"],
+    [/ඳේ/g, "f|a"],
+    [/බේ/g, "fí"],
+    [/චේ/g, "fÉ"],
+    [/ඩේ/g, "fâ"],
+    [/ෆේ/g, "f*a"],
+    [/ගේ/g, "f.a"],
+    [/හේ/g, "fya"],
+    [/පේ/g, "fma"],
+    [/කේ/g, "fla"],
+    [/ලේ/g, "f,a"],
+    [/මේ/g, "fï"],
+    [/නේ/g, "fka"],
+    [/ජේ/g, "fÊ"],
+    [/දේ/g, "foa"],
+    [/රේ/g, "f¾"],
+    [/සේ/g, "fia"],
+    [/ටේ/g, "fÜ"],
+    [/වේ/g, "fõ"],
+    [/තේ/g, "f;a"],
+    [/භේ/g, "fNa"],
+    [/යේ/g, "fha"],
+    [/ඤේ/g, "f[a"],
+    [/ධේ/g, "fè"],
+    [/ථේ/g, "f:a"],
+
+    // Short E (ෙ)
+    [/ෂෙ/g, "fI"],
+    [/ඹෙ/g, "fU"],
+    [/ඓ/g, "ft"],
+    [/ඡෙ/g, "fP"],
+    [/ඪෙ/g, "fV"],
+    [/ඝෙ/g, "f>"],
+    [/ඛෙ/g, "fL"],
+    [/ළෙ/g, "f<"],
+    [/ඟෙ/g, "f`y"],
+    [/ණෙ/g, "fK"],
+    [/ඵෙ/g, "fM"],
+    [/ඨෙ/g, "fG"],
+    [/ඬෙ/g, "f~"],
+    [/ශෙ/g, "fY"],
+    [/ඥෙ/g, "f{"],
+    [/ඳෙ/g, "f|"],
+    [/බෙ/g, "fn"],
+    [/චෙ/g, "fp"],
+    [/ඩෙ/g, "fv"],
+    [/ෆෙ/g, "f*"],
+    [/ගෙ/g, "f."],
+    [/හෙ/g, "fy"],
+    [/ජෙ/g, "fc"],
+    [/කෙ/g, "fl"],
+    [/ලෙ/g, "f,"],
+    [/මෙ/g, "fu"],
+    [/නෙ/g, "fk"],
+    [/පෙ/g, "fm"],
+    [/දෙ/g, "fo"],
+    [/රෙ/g, "fr"],
+    [/සෙ/g, "fi"],
+    [/ටෙ/g, "fg"],
+    [/වෙ/g, "fj"],
+    [/තෙ/g, "f;"],
+    [/භෙ/g, "fN"],
+    [/යෙ/g, "fh"],
+    [/ඤෙ/g, "f["],
+    [/ධෙ/g, "fO"],
+    [/ථෙ/g, "f:"],
+
+    // Special U / UU (ු / ූ)
+    [/තු/g, ";="],
+    [/ගු/g, ".="],
+    [/කු/g, "l="],
+    [/භු/g, "N="],
+    [/ශු/g, "Y="],
+    [/ෂු/g, "I="],
+    [/තූ/g, ";+"],
+    [/ගූ/g, ".+"],
+    [/කූ/g, "l+"],
+    [/භූ/g, "N+"],
+    [/ශූ/g, "Y+"],
+    [/ෂූ/g, "I+"],
+    [/රු/g, "re"],
+    [/රූ/g, "rE"],
+    [/දු/g, "ÿ"],
+    [/දූ/g, "¥"],
+    [/ඳු/g, "÷"],
+    [/ඳූ/g, "ª"],
+    [/ලු/g, "Æ"],
+    [/ලූ/g, "¨"],
+    [/ළු/g, "¿"],
+    [/ඤු/g, "™"],
+
+    // Independent Vowels
+    [/ආ/g, "wd"],
+    [/ඇ/g, "we"],
+    [/ඈ/g, "wE"],
+    [/ඌ/g, "W!"],
+    [/ඖ/g, "T!"],
+    [/ඒ/g, "ta"],
+    [/ඕ/g, "´"],
+
+    // Repaya & Fused I / II / Hal forms
+    [/ර්‍ය/g, "©"],
+    [/ර්/g, "¾"],
+    [/ඳැ/g, "ƒ"],
+    [/ඳි/g, "¢"],
+    [/ඳී/g, "£"],
+    [/දි/g, "È"],
+    [/දී/g, "§"],
+    [/ඨි/g, "À"],
+    [/ඨී/g, "Á"],
+    [/ඡී/g, "Â"],
+    [/ඡි/g, "ý"],
+    [/ඡ්/g, "þ"],
+    [/ඛ්/g, "Ä"],
+    [/ඛි/g, "Å"],
+    [/ඛී/g, "Ç"],
+    [/ච්/g, "É"],
+    [/චි/g, "Ñ"],
+    [/චී/g, "Ö"],
+    [/ජ්/g, "Ê"],
+    [/ජි/g, "ð"],
+    [/ජී/g, "Ô"],
+    [/රි/g, "ß"],
+    [/රී/g, "Í"],
+    [/ඪි/g, "Î"],
+    [/ඪී/g, "Ð"],
+    [/ථි/g, "Ó"],
+    [/ථී/g, "Ò"],
+    [/ඞ්/g, "Ù"],
+    [/ඞී/g, "ü"],
+    [/ඵි/g, "Ý"],
+    [/ඵී/g, "Ú"],
+    [/ට්/g, "Ü"],
+    [/ටි/g, "á"],
+    [/ටී/g, "à"],
+    [/ඩ්/g, "â"],
+    [/ඩි/g, "ä"],
+    [/ඩී/g, "ã"],
+    [/ඬ්/g, "å"],
+    [/ඬි/g, "ç"],
+    [/ඬී/g, "é"],
+    [/ධ්/g, "è"],
+    [/ධි/g, "ê"],
+    [/ධී/g, "ë"],
+    [/බ්/g, "í"],
+    [/බි/g, "ì"],
+    [/බී/g, "î"],
+    [/ම්/g, "ï"],
+    [/මි/g, "ñ"],
+    [/මී/g, "ó"],
+    [/ඹ්/g, "ò"],
+    [/ඹි/g, "ô"],
+    [/ඹී/g, "ö"],
+    [/ව්/g, "õ"],
+    [/වි/g, "ú"],
+    [/වී/g, "ù"],
+    [/ද්‍ර/g, "ø"],
+    [/රැ/g, "/"],
+    [/රෑ/g, "?"],
+
+    // Base consonants & single vowels
+    [/ඟ/g, "`y"],
+    [/ඬ/g, "~"],
+    [/ඳ/g, "|"],
+    [/ඥ/g, "{"],
+    [/ඤ/g, "["],
+    [/ළ/g, "<"],
+    [/ඝ/g, ">"],
+    [/ෂ/g, "I"],
+    [/ං/g, "x"],
+    [/ඃ/g, "#"],
+    [/ඹ/g, "U"],
+    [/ඡ/g, "P"],
+    [/ඪ/g, "V"],
+    [/ඊ/g, "B"],
+    [/ඣ/g, "CO"],
+    [/ඛ/g, "L"],
+    [/ණ/g, "K"],
+    [/ඵ/g, "M"],
+    [/ඨ/g, "G"],
+    [/ෆ/g, "*"],
+    [/ල/g, ","],
+    [/ථ/g, ":"],
+    [/ත/g, ";"],
+    [/ක‍/g, "C"],
+    [/ත‍/g, "F"],
+    [/න‍/g, "J"],
+    [/භ/g, "N"],
+    [/ධ/g, "O"],
+    [/ඍ/g, "R"],
+    [/ඔ/g, "T"],
+    [/උ/g, "W"],
+    [/ශ/g, "Y"],
+    [/ඉ/g, "b"],
+    [/ජ/g, "c"],
+    [/ට/g, "g"],
+    [/ය/g, "h"],
+    [/ස/g, "i"],
+    [/ව/g, "j"],
+    [/න/g, "k"],
+    [/ක/g, "l"],
+    [/ප/g, "m"],
+    [/බ/g, "n"],
+    [/ද/g, "o"],
+    [/ච/g, "p"],
+    [/ර/g, "r"],
+    [/එ/g, "t"],
+    [/ම/g, "u"],
+    [/ඩ/g, "v"],
+    [/අ/g, "w"],
+    [/හ/g, "y"],
+    [/ග/g, "."],
+
+    // Remaining dependent vowel signs
+    [/ැ/g, "e"],
+    [/ෑ/g, "E"],
+    [/ෙ/g, "f"],
+    [/ු/g, "q"],
+    [/ි/g, "s"],
+    [/ූ/g, "Q"],
+    [/ී/g, "S"],
+    [/ෲ/g, "DD"],
+    [/ෘ/g, "D"],
+    [/ෟ/g, "!"],
+    [/ා/g, "d"],
+    [/්/g, "a"]
+  ];
+
+  function unicodeToFm(input) {
+    if (!input) return "";
+    var text = String(input);
+    for (var i = 0; i < FM_RULES.length; i++) {
+      text = text.replace(FM_RULES[i][0], FM_RULES[i][1]);
+    }
+    return text.replace(/[\u200C\u200D]/g, "");
+  }
+
+  function isFmLegacyFont(fontName) {
+    if (!fontName) return false;
+    var f = String(fontName).trim();
+    if (!f) return false;
+    if (/\bLibre\b/i.test(f)) return false;
+    if (/^(FM[\s\-_]?|FMA|FMB|FMC|FMD|FMG|FMK|FMM|FMR|FMS|DL[\s\-_])/i.test(f)) return true;
+    if (/\b(Basuru|Abhaya|Bindumathi|Malithi|Derana|Samantha|Rajantha|Sandhya|Ganga|Arjunn|Emanee)\b/i.test(f) && !/Unicode/i.test(f)) {
+      return true;
+    }
+    return false;
+  }
+
+  function containsSinhala(str) {
+    return /[\u0D80-\u0DFF]/.test(String(str || ""));
+  }
+
+  function containsTamil(str) {
+    return /[\u0B80-\u0BFF]/.test(String(str || ""));
+  }
+
+  function containsEnglishLetters(str) {
+    return /[A-Za-z]/.test(String(str || ""));
+  }
+
+  /**
+   * Splits text into script-aware runs so English/Latin words, numbers, and ASCII punctuation
+   * are isolated from Sinhala/Tamil text and assigned the dedicated English font.
+   */
+  function splitMixedScriptRuns(text, primaryLanguage) {
+    var src = String(text || "");
+    if (!src) return [];
+    if (primaryLanguage === "en") {
+      return [{ text: src, script: "english", isEnglish: true }];
+    }
+
+    // Match either:
+    // 1. Sinhala/Tamil script runs (including combining marks and ZWJ)
+    // 2. English/Latin words + numbers + ASCII punctuation + spaces
+    var pattern = /([\u0D80-\u0DFF\u0B80-\u0BFF\u200C\u200D]+|[^\u0D80-\u0DFF\u0B80-\u0BFF\u200C\u200D]+)/g;
+    var parts = src.match(pattern) || [src];
+
+    return parts.map(function (chunk) {
+      var isNative = /[\u0D80-\u0DFF\u0B80-\u0BFF]/.test(chunk);
+      return {
+        text: chunk,
+        script: isNative ? (primaryLanguage || "si") : "english",
+        isEnglish: !isNative
+      };
+    });
+  }
+
+  /**
+   * Converts only Sinhala runs to FM legacy glyphs while leaving English words intact.
+   */
+  function convertTextForFont(text, fontFamily, primaryLanguage, forceFm) {
+    var src = String(text || "");
+    if (!src) return "";
+    if (!forceFm && !isFmLegacyFont(fontFamily)) {
+      return src;
+    }
+    var runs = splitMixedScriptRuns(src, primaryLanguage || "si");
+    return runs.map(function (r) {
+      if (!r.isEnglish && containsSinhala(r.text)) {
+        return unicodeToFm(r.text);
+      }
+      return r.text;
+    }).join("");
+  }
+
+  var api = {
+    unicodeToFm: unicodeToFm,
+    isFmLegacyFont: isFmLegacyFont,
+    containsSinhala: containsSinhala,
+    containsTamil: containsTamil,
+    containsEnglishLetters: containsEnglishLetters,
+    splitMixedScriptRuns: splitMixedScriptRuns,
+    convertTextForFont: convertTextForFont
+  };
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.VoxFmConverter = api;
+  }
+})(typeof window !== "undefined" ? window : globalThis);

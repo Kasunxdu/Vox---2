@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ExtensionList>
+  <Extension Id="com.kxcore.voxsinhala.panel">
+    <HostList>
+      <!-- Open chrome://inspect or http://localhost:8088 to debug in Premiere Pro on Windows -->
+      <Host Name="PPRO" Port="8088" />
+    </HostList>
+  </Extension>
+</ExtensionList>

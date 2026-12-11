@@ -1,0 +1,8 @@
+{
+  "name": "VoXසිංහල by kxcore",
+  "description": "Low-GPU Adobe Premiere Pro Sinhala Speech-to-Text Caption Extension Studio, Live Style Customizer, and Windows Inno Setup Installer Architect.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
