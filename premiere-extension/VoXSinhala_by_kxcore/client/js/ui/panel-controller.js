@@ -697,6 +697,14 @@
     if (window.VoxPreviewMonitor) window.VoxPreviewMonitor.renderFrameAt(0.4);
   }
 
+  function formatFpsDisplay(fps) {
+    var val = Number(fps) > 0 ? Number(fps) : 25;
+    if (Math.abs(val - 23.976) < 0.01) return "23.976";
+    if (Math.abs(val - 29.97) < 0.01) return "29.97";
+    if (Math.abs(val - 59.94) < 0.01) return "59.94";
+    return Math.abs(val - Math.round(val)) < 0.01 ? String(Math.round(val)) : val.toFixed(2);
+  }
+
   function inspectPremiereBridge(announce) {
     var bridge = window.VoxPremiereBridge;
     if (!bridge) return;
@@ -720,7 +728,7 @@
           if (announce && ctx && ctx.error) setStatus(ctx.error, 0, true);
           return;
         }
-        var summary = ctx.sequenceName + " · " + ctx.aspectCategory + " @ " + ctx.fps + "fps";
+        var summary = ctx.sequenceName + " · " + ctx.aspectCategory + " @ " + (ctx.displayFps || formatFpsDisplay(ctx.fps)) + "fps";
         if (ctx.mode === "selected_clips") summary += " · " + ctx.selectedCount + " clip(s)";
         else if (ctx.mode === "in_out_range") summary += " · In-Out " + Number(ctx.rangeInSeconds).toFixed(1) + "s–" + Number(ctx.rangeOutSeconds).toFixed(1) + "s";
         if (box) box.textContent = summary;
@@ -788,9 +796,12 @@
       (async function () {
         try {
           var allRaw = [];
+          var frameStep = 1 / (geom.fps > 0 ? geom.fps : 25);
+
           for (var i = 0; i < queue.length; i++) {
             var item = queue[i];
-            setStatus("Extracting 16kHz mono audio (" + (i + 1) + "/" + queue.length + "): " + item.label, 20 + Math.round((i / queue.length) * 35), false);
+            var speedRatio = Number(item.speedRatio) > 0 ? Number(item.speedRatio) : 1;
+            setStatus("Extracting 16kHz PCM audio (" + (i + 1) + "/" + queue.length + "): " + item.label, 18 + Math.round((i / queue.length) * 28), false);
             var exRes = await extractor.extractAudioOnly({
               mediaPath: item.mediaPath,
               startSec: item.startSec,
@@ -800,40 +811,71 @@
             });
             cleanupQueue.push(exRes.cleanup);
 
-            setStatus("Transcribing speech & timestamps (" + selectedModel + ")...", 55 + Math.round((i / queue.length) * 25), false);
-            var trRes = await transcriber.transcribeAudioFile({
-              audioFilePath: exRes.audioFilePath,
-              mimeType: exRes.mimeType,
-              apiKey: cfg.geminiApiKey,
-              model: selectedModel,
-              language: state.language,
-              cleanFillers: state.cleanFillers,
-              autoCodeSwitch: state.autoCodeSwitch,
-              fps: geom.fps,
-              aspectCategory: geom.aspect,
-              maxLines: state.settings.maxLines,
-              pacingMode: state.pacingMode,
-              clipDurationSec: item.durationSec,
-              signal: activeAbort.signal
+            var chunks = typeof extractor.splitWavIntoSyncChunks === "function"
+              ? extractor.splitWavIntoSyncChunks(exRes.audioFilePath, 20)
+              : [{
+                  audioFilePath: exRes.audioFilePath,
+                  mimeType: exRes.mimeType,
+                  windowStartSec: 0,
+                  windowDurationSec: exRes.durationSec || item.durationSec || 0,
+                  cleanup: function () {}
+                }];
+            chunks.forEach(function (ch) {
+              if (ch && typeof ch.cleanup === "function") cleanupQueue.push(ch.cleanup);
             });
 
-            (trRes.rawSegments || []).forEach(function (rs, idx) {
-              var offset = Number(item.timelineOffsetSec) || 0;
-              allRaw.push({
-                id: "raw-" + (allRaw.length + idx + 1),
-                start: Number((rs.start + offset).toFixed(3)),
-                end: Number((rs.end + offset).toFixed(3)),
-                speaker: rs.speaker || "",
-                text: rs.text,
-                words: (rs.words || []).map(function (w) {
-                  return {
-                    word: w.word,
-                    start: Number((Number(w.start) + offset).toFixed(3)),
-                    end: Number((Number(w.end) + offset).toFixed(3))
-                  };
-                })
+            for (var ci = 0; ci < chunks.length; ci++) {
+              var ch = chunks[ci];
+              var chunkWinDur = Number(ch.windowDurationSec) > 0
+                ? Number(ch.windowDurationSec)
+                : (Number(exRes.durationSec) || Number(item.durationSec) || 0);
+              var pct = 46 + Math.round((((i + (ci + 0.5) / chunks.length) / queue.length)) * 38);
+              setStatus(
+                "Syncing speech timestamps (" + selectedModel + (chunks.length > 1 ? (" · Part " + (ci + 1) + "/" + chunks.length) : "") + ")...",
+                pct,
+                false
+              );
+
+              var trRes = await transcriber.transcribeAudioFile({
+                audioFilePath: ch.audioFilePath,
+                mimeType: ch.mimeType || exRes.mimeType,
+                apiKey: cfg.geminiApiKey,
+                model: selectedModel,
+                language: state.language,
+                cleanFillers: state.cleanFillers,
+                autoCodeSwitch: state.autoCodeSwitch,
+                fps: geom.fps,
+                aspectCategory: geom.aspect,
+                maxLines: state.settings.maxLines,
+                pacingMode: state.pacingMode,
+                windowDurationSec: chunkWinDur,
+                windowStartSec: Number(ch.windowStartSec) || 0,
+                clipDurationSec: chunkWinDur,
+                signal: activeAbort.signal
               });
-            });
+
+              var timelineBase = (Number(item.timelineOffsetSec) || 0) + ((Number(ch.windowStartSec) || 0) / speedRatio);
+              (trRes.rawSegments || []).forEach(function (rs, idx) {
+                var segStart = Math.max(0, timelineBase + (Number(rs.start) || 0) / speedRatio);
+                var segEnd = Math.max(segStart + frameStep, timelineBase + (Number(rs.end) || 0) / speedRatio);
+                allRaw.push({
+                  id: "raw-" + (allRaw.length + idx + 1),
+                  start: Number(segStart.toFixed(6)),
+                  end: Number(segEnd.toFixed(6)),
+                  speaker: rs.speaker || "",
+                  text: rs.text,
+                  words: (rs.words || []).map(function (w) {
+                    var ws = Math.max(0, timelineBase + (Number(w.start) || 0) / speedRatio);
+                    var we = Math.max(ws + frameStep, timelineBase + (Number(w.end) || 0) / speedRatio);
+                    return {
+                      word: w.word,
+                      start: Number(ws.toFixed(6)),
+                      end: Number(we.toFixed(6))
+                    };
+                  })
+                });
+              });
+            }
           }
 
           allRaw.sort(function (a, b) { return a.start - b.start; });
@@ -852,6 +894,9 @@
 
           renderTranscriptList();
           updateSelectedClipBannerUI();
+          if (window.VoxPreviewMonitor) {
+            window.VoxPreviewMonitor.renderFrameAt(state.segments.length > 0 ? state.segments[0].start : 0);
+          }
 
           if (window.__adobe_cep__ && renderer) {
             setStatus("Rendering crisp PNG captions & placing on timeline tracks...", 90, false);
@@ -899,7 +944,7 @@
       }
       var startVal = Math.max(0, parseFloat(el("localStartSecInput") ? el("localStartSecInput").value : 0) || 0);
       var durVal = Math.max(0, parseFloat(el("localDurSecInput") ? el("localDurSecInput").value : 0) || 0);
-      extractAndTranscribeQueue([{ label: state.localMediaName || "Local File", mediaPath: state.localMediaPath, startSec: startVal, durationSec: durVal, timelineOffsetSec: 0 }]);
+      extractAndTranscribeQueue([{ label: state.localMediaName || "Local File", mediaPath: state.localMediaPath, startSec: startVal, durationSec: durVal, timelineOffsetSec: 0, speedRatio: 1 }]);
       return;
     }
 
@@ -917,7 +962,8 @@
             mediaPath: c.mediaPath,
             startSec: Number(c.extractStartSeconds) || 0,
             durationSec: Math.max(0.25, Number(c.extractDurationSeconds) || 5),
-            timelineOffsetSec: Number(c.timelineStartSeconds) || 0
+            timelineOffsetSec: Number(c.timelineStartSeconds) || 0,
+            speedRatio: Number(c.speedRatio) > 0 ? Number(c.speedRatio) : 1
           });
         });
       } else {
@@ -927,7 +973,8 @@
             mediaPath: seg.mediaPath,
             startSec: Number(seg.extractStartSeconds) || 0,
             durationSec: Math.max(0.25, Number(seg.extractDurationSeconds) || 5),
-            timelineOffsetSec: Number(seg.timelineStartSeconds) || 0
+            timelineOffsetSec: Number(seg.timelineStartSeconds) || 0,
+            speedRatio: Number(seg.speedRatio) > 0 ? Number(seg.speedRatio) : 1
           });
         });
       }

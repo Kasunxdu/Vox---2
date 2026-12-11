@@ -8,16 +8,17 @@
   function snapToFrame(seconds, fps) {
     var safeFps = Number(fps) > 0 ? Number(fps) : 25;
     var val = Math.max(0, Number(seconds) || 0);
-    return Number((Math.round(val * safeFps) / safeFps).toFixed(4));
+    return Number((Math.round(val * safeFps) / safeFps).toFixed(6));
   }
 
   function snapDurationAtLeastOneFrame(startSec, endSec, fps) {
     var safeFps = Number(fps) > 0 ? Number(fps) : 25;
     var minStep = 1 / safeFps;
     var s = snapToFrame(startSec, safeFps);
-    var e = snapToFrame(endSec, safeFps);
-    if (e < s + minStep * 2) {
-      e = snapToFrame(s + Math.max(0.12, minStep * 3), safeFps);
+    var rawEnd = Math.max(s + minStep, Number(endSec) || s + minStep);
+    var e = snapToFrame(rawEnd, safeFps);
+    if (e < s + minStep * 0.85) {
+      e = snapToFrame(s + minStep, safeFps);
     }
     return { start: s, end: e };
   }
@@ -66,64 +67,131 @@
     };
   }
 
+  function interpolateTokensOverAnchors(tokens, anchors, segStart, segEnd, safeFps) {
+    var n = tokens.length;
+    var m = anchors.length;
+    var frameStep = 1 / safeFps;
+    var out = [];
+
+    if (m === 1) {
+      var a0s = Math.max(0, isFinite(anchors[0].start) ? anchors[0].start : segStart);
+      var a0e = Math.max(a0s + frameStep, isFinite(anchors[0].end) ? anchors[0].end : segEnd);
+      var weights = tokens.map(function (t) { return estimateWordVisualWeight(t) + 1.0; });
+      var sumW = weights.reduce(function (acc, v) { return acc + v; }, 0) || 1;
+      var cur = a0s;
+      for (var i = 0; i < n; i++) {
+        var share = (weights[i] / sumW) * (a0e - a0s);
+        var nextCur = i === n - 1 ? a0e : cur + share;
+        var sn = snapDurationAtLeastOneFrame(cur, Math.max(cur + frameStep, nextCur), safeFps);
+        out.push({ word: tokens[i], start: sn.start, end: sn.end });
+        cur = nextCur;
+      }
+      return out;
+    }
+
+    for (var k = 0; k < n; k++) {
+      var uStart = k / n;
+      var uEnd = (k + 1) / n;
+      var idxS = Math.min(m - 1, Math.floor(uStart * m));
+      var idxE = Math.min(m - 1, Math.max(idxS, Math.ceil(uEnd * m) - 1));
+      var fracS = (uStart * m) - idxS;
+      var fracE = (uEnd * m) - idxE;
+      var sTime = anchors[idxS].start + Math.max(0, Math.min(1, fracS)) * Math.max(frameStep, anchors[idxS].end - anchors[idxS].start);
+      var eTime = anchors[idxE].start + Math.max(0, Math.min(1, fracE)) * Math.max(frameStep, anchors[idxE].end - anchors[idxE].start);
+      if (k === 0) sTime = anchors[0].start;
+      if (k === n - 1) eTime = Math.max(sTime + frameStep, anchors[m - 1].end);
+      var snapped = snapDurationAtLeastOneFrame(sTime, Math.max(sTime + frameStep, eTime), safeFps);
+      out.push({ word: tokens[k], start: snapped.start, end: snapped.end });
+    }
+    return finalizeNonOverlappingWordList(out, safeFps);
+  }
+
+  function finalizeNonOverlappingWordList(items, safeFps) {
+    var frameStep = 1 / safeFps;
+    for (var i = 0; i < items.length; i++) {
+      var ws = Math.max(0, Number(items[i].start) || 0);
+      var we = Math.max(ws + frameStep, Number(items[i].end) || (ws + frameStep));
+      if (i > 0) {
+        var prev = items[i - 1];
+        if (prev.end > ws) {
+          if (ws >= prev.start + frameStep) {
+            prev.end = snapToFrame(ws, safeFps);
+          } else {
+            ws = snapToFrame(prev.start + frameStep, safeFps);
+            prev.end = ws;
+            we = Math.max(ws + frameStep, we);
+          }
+        }
+      }
+      var sn = snapDurationAtLeastOneFrame(ws, we, safeFps);
+      items[i].start = sn.start;
+      items[i].end = sn.end;
+    }
+    return items;
+  }
+
   function buildWordTimingsForSegment(seg, cleanFillers, language, fps) {
+    var safeFps = Number(fps) > 0 ? Number(fps) : 25;
+    var frameStep = 1 / safeFps;
     var rawText = String((seg && seg.text) || "").trim();
     var text = cleanFillers ? cleanFillerWords(rawText, language) : rawText;
     var tokens = text.split(/\s+/).filter(Boolean);
     if (tokens.length === 0) return [];
 
     var segStart = Math.max(0, Number(seg.start) || 0);
-    var segEnd = Math.max(segStart + 0.16, Number(seg.end) || segStart + tokens.length * 0.36);
+    var segEnd = Math.max(segStart + frameStep, Number(seg.end) || (segStart + tokens.length * 0.28));
     var srcWords = Array.isArray(seg.words) ? seg.words : [];
 
-    var normalized = [];
     if (srcWords.length > 0) {
       var filtered = srcWords.map(function (w) {
         var wt = cleanFillers ? cleanFillerWords(String(w.word || ""), language) : String(w.word || "").trim();
+        var ws = Math.max(0, Number(w.start));
+        var we = Math.max(ws + frameStep, Number(w.end));
         return {
           word: wt,
-          start: Number(w.start),
-          end: Number(w.end)
+          start: ws,
+          end: we
         };
-      }).filter(function (w) { return w.word.length > 0 && !isNaN(w.start) && !isNaN(w.end); });
+      }).filter(function (w) { return w.word.length > 0 && isFinite(w.start) && isFinite(w.end); });
 
       if (filtered.length === tokens.length) {
-        var prev = segStart;
+        var exactList = [];
         for (var i = 0; i < tokens.length; i++) {
-          var ws = Math.max(prev, Math.min(segEnd - 0.05, filtered[i].start));
-          var we = i === tokens.length - 1
-            ? Math.max(ws + 0.08, segEnd)
-            : Math.max(ws + 0.08, Math.min(segEnd, filtered[i].end));
-          prev = we;
-          normalized.push({
+          exactList.push({
             word: tokens[i],
-            start: snapToFrame(ws, fps),
-            end: snapToFrame(we, fps)
+            start: Math.max(0, filtered[i].start),
+            end: Math.max(filtered[i].start + frameStep, filtered[i].end)
           });
         }
-        return normalized;
+        return finalizeNonOverlappingWordList(exactList, safeFps);
+      }
+
+      if (filtered.length > 0) {
+        return interpolateTokensOverAnchors(tokens, filtered, segStart, segEnd, safeFps);
       }
     }
 
-    var totalDur = segEnd - segStart;
-    var weights = tokens.map(function (w) { return estimateWordVisualWeight(w) + 1.4; });
+    var totalDur = Math.max(frameStep * tokens.length, segEnd - segStart);
+    var weights = tokens.map(function (w) { return estimateWordVisualWeight(w) + 1.1; });
     var sum = weights.reduce(function (a, b) { return a + b; }, 0) || 1;
     var cursor = segStart;
+    var normalized = [];
     for (var k = 0; k < tokens.length; k++) {
       var share = (weights[k] / sum) * totalDur;
       var sTime = cursor;
-      cursor = k === tokens.length - 1 ? segEnd : Math.min(segEnd, cursor + share);
+      cursor = k === tokens.length - 1 ? Math.max(sTime + frameStep, segEnd) : (cursor + share);
+      var sn = snapDurationAtLeastOneFrame(sTime, Math.max(sTime + frameStep, cursor), safeFps);
       normalized.push({
         word: tokens[k],
-        start: snapToFrame(sTime, fps),
-        end: snapToFrame(Math.max(sTime + 0.08, cursor), fps)
+        start: sn.start,
+        end: sn.end
       });
     }
-    return normalized;
+    return finalizeNonOverlappingWordList(normalized, safeFps);
   }
 
   /**
-   * Assigns trackLayer (0 = primary V2 track, 1 = upper V3 track) so fast or overlapping speech
+   * Assigns trackLayer (0 = primary V+1 track, 1 = upper V+2 track) so fast or overlapping speech
    * never overwrites or truncates the preceding phrase.
    */
   function assignMultiTrackLayers(segments) {
@@ -131,9 +199,9 @@
     var track1End = -1;
     return (segments || []).map(function (seg) {
       var s = Math.max(0, Number(seg.start) || 0);
-      var e = Math.max(s + 0.12, Number(seg.end) || s + 0.5);
+      var e = Math.max(s + 0.02, Number(seg.end) || s + 0.25);
       var layer = 0;
-      if (s < track0End - 0.008) {
+      if (s < track0End - 0.004) {
         layer = 1;
         track1End = Math.max(track1End, e);
       } else {
@@ -146,7 +214,7 @@
 
   /**
    * Adaptive Word Pacing: groups raw speech segments & word timings into natural readable phrases
-   * matching speech cadence, punctuation, and sequence frame dimensions.
+   * matching speech cadence, punctuation, and sequence frame dimensions with zero timestamp drift.
    */
   function paceCaptionSegments(rawSegments, options) {
     var opts = options || {};
@@ -196,7 +264,7 @@
           var endsSoftClause = /[,;:]$/.test(prevWord.word) && chunk.length >= 2;
           var exceedsBudget = (chunkWeight + wWeight > budget.maxChars) || (chunk.length >= budget.maxWords);
 
-          if (pauseGap >= 0.28 || endsClause || (endsSoftClause && chunkWeight >= budget.maxChars * 0.55) || exceedsBudget) {
+          if (pauseGap >= 0.20 || endsClause || (endsSoftClause && chunkWeight >= budget.maxChars * 0.55) || exceedsBudget) {
             flushChunk();
           }
         }

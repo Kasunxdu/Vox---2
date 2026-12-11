@@ -140,15 +140,38 @@
     return { ok: true, model: targetModel, probeModel: probeModel, reply: (text || "OK").trim() };
   }
 
-  async function requestTimedAlignment(apiKey, alignModel, mimeType, base64Audio, referenceTranscript, langInstruction, signal) {
+  function parseTimestampSec(val) {
+    if (typeof val === "number") return isFinite(val) ? val : NaN;
+    var s = String(val || "").trim();
+    if (!s) return NaN;
+    if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+    var parts = s.split(":");
+    if (parts.length === 2 || parts.length === 3) {
+      var secs = 0;
+      for (var i = 0; i < parts.length; i++) {
+        var n = parseFloat(parts[i].replace(",", "."));
+        if (isNaN(n)) return NaN;
+        secs = secs * 60 + n;
+      }
+      return secs;
+    }
+    return NaN;
+  }
+
+  async function requestTimedAlignment(apiKey, alignModel, mimeType, base64Audio, referenceTranscript, langInstruction, windowDurationSec, signal) {
     var endpoint = "https://generativelanguage.googleapis.com/v1beta/models/" +
       encodeURIComponent(alignModel) + ":generateContent?key=" + encodeURIComponent(apiKey.trim());
+
+    var durNote = windowDurationSec > 0
+      ? (" This audio clip duration is exactly " + windowDurationSec.toFixed(2) + " seconds; all timestamps MUST lie strictly within 0.00 to " + windowDurationSec.toFixed(2) + ".")
+      : "";
 
     var promptParts = [
       "You are an expert speech-to-timestamp aligner and broadcast captioner.",
       langInstruction,
       "Group segments along natural spoken phrases and speech pauses (do NOT merge unrelated sentences, and do NOT artificially chop into fixed 3-word groups).",
-      "Provide exact start and end timestamps in seconds for every phrase AND exact word-level start/end timings in `words` matching the spoken audio cadence."
+      "SYNC PRECISION RULE: Measure every `start` and `end` strictly in elapsed decimal seconds starting from 0.00 at the exact start of this audio file (preserve any leading silence before speech starts).",
+      "Record true acoustic word onset and offset in `words`: short rapid words MUST keep their real brief duration (e.g., 0.08s-0.18s). NEVER space words uniformly, NEVER invent minimum padding, and NEVER let timestamps drift late." + durNote
     ];
     if (referenceTranscript) {
       promptParts.push("Use this verbatim speech transcript as your exact word reference (preserving Sinhala/Tamil Unicode and English Latin script cleanly): " + referenceTranscript);
@@ -162,6 +185,7 @@
         ]
       }],
       generationConfig: {
+        temperature: 0,
         responseMimeType: "application/json",
         responseSchema: buildTimestampResponseSchema()
       }
@@ -180,7 +204,7 @@
     var cfg = window.VoxConfig;
     var pacing = window.VoxPacingEngine;
     var audioFilePath = options.audioFilePath;
-    var mimeType = options.mimeType || "audio/mp3";
+    var mimeType = options.mimeType || "audio/wav";
     var apiKey = options.apiKey;
     var model = cfg ? cfg.normalizeModelId(options.model) : (options.model || "gemini-3.5-transcribe");
     var language = options.language || "si";
@@ -190,6 +214,9 @@
     var aspectCategory = options.aspectCategory || "16:9";
     var maxLines = options.maxLines || 2;
     var pacingMode = options.pacingMode || "adaptive";
+    var windowDurationSec = Number(options.windowDurationSec) > 0
+      ? Number(options.windowDurationSec)
+      : (Number(options.clipDurationSec) > 0 ? Number(options.clipDurationSec) : 0);
     var signal = options.signal;
 
     if (!apiKey || !apiKey.trim()) {
@@ -221,18 +248,19 @@
         tJson.candidates[0].content.parts[0] && tJson.candidates[0].content.parts[0].text) || "";
       transcriptText = transcriptText.trim();
       if (!transcriptText) {
-        throw new Error("Gemini speech transcription returned empty text.");
+        // Silent chunk check: return empty segments rather than crashing chunk loop
+        return { rawSegments: [], segments: [], model: model };
       }
 
       // Pass 2: Audio-grounded word-level timestamp alignment using gemini-3.5-flash-lite
       try {
-        var aligned = await requestTimedAlignment(apiKey, "gemini-3.5-flash-lite", mimeType, base64Audio, transcriptText, langInstruction, signal);
+        var aligned = await requestTimedAlignment(apiKey, "gemini-3.5-flash-lite", mimeType, base64Audio, transcriptText, langInstruction, windowDurationSec, signal);
         if (aligned && Array.isArray(aligned.segments) && aligned.segments.length > 0) {
           parsedSegments = aligned.segments;
         }
       } catch (alignErr) {
-        // Fallback: preserve exact transcript and distribute smoothly across clip duration
-        var dur = Math.max(1.0, Number(options.clipDurationSec) || (transcriptText.split(/\s+/).length * 0.42));
+        // Fallback: distribute smoothly within exact windowDurationSec
+        var dur = windowDurationSec > 0 ? windowDurationSec : Math.max(0.5, transcriptText.split(/\s+/).length * 0.34);
         parsedSegments = [{
           start: 0,
           end: dur,
@@ -242,18 +270,40 @@
         }];
       }
     } else {
-      var directRes = await requestTimedAlignment(apiKey, model, mimeType, base64Audio, "", langInstruction, signal);
+      var directRes = await requestTimedAlignment(apiKey, model, mimeType, base64Audio, "", langInstruction, windowDurationSec, signal);
       parsedSegments = directRes && Array.isArray(directRes.segments) ? directRes.segments : [];
     }
 
+    var minStep = 1 / fps;
+    var maxBound = windowDurationSec > 0 ? windowDurationSec : Infinity;
+
     var rawList = (parsedSegments || []).map(function (seg, idx) {
+      var sRaw = parseTimestampSec(seg.start);
+      var eRaw = parseTimestampSec(seg.end);
+      var s = Math.max(0, Math.min(maxBound - minStep, isFinite(sRaw) ? sRaw : 0));
+      var e = Math.max(s + minStep, Math.min(maxBound, isFinite(eRaw) ? eRaw : (s + 0.4)));
+      var wordsIn = Array.isArray(seg.words) ? seg.words : [];
+      var cleanWords = [];
+      for (var wi = 0; wi < wordsIn.length; wi++) {
+        var wText = String(wordsIn[wi].word || "").trim();
+        if (!wText) continue;
+        var wsRaw = parseTimestampSec(wordsIn[wi].start);
+        var weRaw = parseTimestampSec(wordsIn[wi].end);
+        var ws = isFinite(wsRaw) ? Math.max(0, Math.min(maxBound - minStep, wsRaw)) : s;
+        var we = isFinite(weRaw) ? Math.max(ws + minStep, Math.min(maxBound, weRaw)) : (ws + minStep);
+        cleanWords.push({ word: wText, start: ws, end: we });
+      }
+      if (cleanWords.length > 0) {
+        s = Math.min(s, cleanWords[0].start);
+        e = Math.max(e, cleanWords[cleanWords.length - 1].end);
+      }
       return {
         id: "raw-" + (idx + 1),
-        start: Math.max(0, Number(seg.start) || 0),
-        end: Math.max((Number(seg.start) || 0) + 0.2, Number(seg.end) || 0.5),
+        start: s,
+        end: Math.max(s + minStep, e),
         speaker: seg.speaker || "",
         text: String(seg.text || "").trim(),
-        words: Array.isArray(seg.words) ? seg.words : []
+        words: cleanWords
       };
     }).filter(function (s) { return s.text.length > 0; });
 

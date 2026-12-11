@@ -56,7 +56,12 @@
     }
     var badge = el("previewAspectBadge");
     if (badge) {
-      badge.textContent = (aspectMode === "auto" ? "Auto " : "") + aspect + " · " + sequenceGeometry.fps + "fps";
+      var fpsNum = Number(sequenceGeometry.fps) > 0 ? Number(sequenceGeometry.fps) : 25;
+      var fpsText = Math.abs(fpsNum - 23.976) < 0.01 ? "23.976"
+        : (Math.abs(fpsNum - 29.97) < 0.01 ? "29.97"
+          : (Math.abs(fpsNum - 59.94) < 0.01 ? "59.94"
+            : (Math.abs(fpsNum - Math.round(fpsNum)) < 0.01 ? String(Math.round(fpsNum)) : fpsNum.toFixed(2))));
+      badge.textContent = (aspectMode === "auto" ? "Auto " : "") + aspect + " · " + fpsText + "fps";
     }
   }
 
@@ -138,7 +143,9 @@
     var selectedIds = st.selectedSegmentIds || [];
     var offsetSec = (Number(globalSettings.syncOffsetMs) || 0) / 1000;
 
-    playheadSec = Math.max(0, Number(sec) || 0);
+    if (typeof sec === "number" && !isNaN(sec)) {
+      playheadSec = Math.max(0, sec);
+    }
     updateScrubBounds();
 
     if (segments.length === 0) {
@@ -153,7 +160,7 @@
         ? st.clipOverrides[seg.id].syncOffsetMs / 1000
         : offsetSec;
       var s = Math.max(0, Number(seg.start) + effOffset);
-      var e = Math.max(s + 0.12, Number(seg.end) + effOffset);
+      var e = Math.max(s + 0.04, Number(seg.end) + effOffset);
       if (playheadSec >= s && playheadSec <= e) {
         activeSeg = seg;
         // Prefer upper track if overlapping at playhead
@@ -161,10 +168,20 @@
       }
     }
 
-    if (!activeSeg && selectedIds.length > 0) {
-      activeSeg = segments.find(function (x) { return x.id === selectedIds[0]; }) || segments[0];
+    var inGap = !activeSeg;
+    if (inGap) {
+      if (isPlaying || playheadSec > 0.001) {
+        if (!isPlaying && selectedIds.length > 0) {
+          activeSeg = segments.find(function (x) { return x.id === selectedIds[0]; }) || null;
+        }
+        if (!activeSeg) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          return;
+        }
+      } else {
+        activeSeg = (selectedIds.length > 0 && segments.find(function (x) { return x.id === selectedIds[0]; })) || segments[0];
+      }
     }
-    if (!activeSeg) activeSeg = segments[0];
 
     var override = (st.clipOverrides && st.clipOverrides[activeSeg.id]) || null;
     var eff = override ? Object.assign({}, globalSettings, override) : globalSettings;
@@ -180,14 +197,19 @@
     }
 
     var localTime = Math.max(0, playheadSec - segOffset);
+    var insideActiveSeg = localTime >= (Number(activeSeg.start) || 0) - 0.02 && localTime <= (Number(activeSeg.end) || 0) + 0.02;
     var activeIdx = -1;
     var visibleCount = words.length;
     if (effPreset === "typewriter") {
-      visibleCount = words.filter(function (w) { return localTime >= w.start; }).length || 1;
+      visibleCount = insideActiveSeg
+        ? (words.filter(function (w) { return localTime >= w.start; }).length || 1)
+        : words.length;
       activeIdx = Math.max(0, visibleCount - 1);
     } else if (eff.animationStyle === "glow-highlight" || effPreset === "box-highlight" || effPreset === "emphasis-zoom") {
       activeIdx = words.findIndex(function (w) { return localTime >= w.start && localTime <= w.end; });
-      if (activeIdx < 0) activeIdx = Math.min(words.length - 1, Math.floor(words.length / 2));
+      if (activeIdx < 0 && !isPlaying && !insideActiveSeg) {
+        activeIdx = Math.min(words.length - 1, Math.floor(words.length / 2));
+      }
     }
 
     var trackBadge = el("previewTrackBadge");
@@ -203,7 +225,7 @@
       words: words,
       activeWordIdx: activeIdx,
       visibleCount: visibleCount,
-      localTimeSec: localTime,
+      localTimeSec: insideActiveSeg ? localTime : null,
       localFontMap: st.localFontMap,
       autoCodeSwitch: st.autoCodeSwitch
     });

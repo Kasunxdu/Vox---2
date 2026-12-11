@@ -5,7 +5,10 @@ import {
   DetectedSequenceAspect,
   WordTiming,
 } from "../types/caption";
-import { cleanCaptionFillerWords, hexToRgba } from "./captions";
+import {
+  buildWordTimingsForSegment,
+  hexToRgba,
+} from "./captions";
 import {
   containsSinhala,
   getFmDisplayAlias,
@@ -115,45 +118,10 @@ export function resolveDualFonts(
 export function buildSegmentWordTimings(
   seg: CaptionSegment,
   cleanFillers: boolean,
-  language: CaptionLanguage
+  language: CaptionLanguage,
+  fps = 25
 ): WordTiming[] {
-  const rawText = String(seg.text || "").trim();
-  const text = cleanFillers
-    ? cleanCaptionFillerWords(rawText, language)
-    : rawText;
-  const tokens = text.split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return [];
-
-  const start = Math.max(0, Number(seg.start) || 0);
-  const end = Math.max(start + 0.25, Number(seg.end) || start + 1.0);
-  const srcWords = Array.isArray(seg.words) ? seg.words : [];
-
-  if (srcWords.length === tokens.length) {
-    let prev = start;
-    return tokens.map((tok, idx) => {
-      const ws = Math.max(prev, Number(srcWords[idx].start) || prev);
-      const we =
-        idx === tokens.length - 1
-          ? Math.max(ws + 0.08, end)
-          : Math.max(
-              ws + 0.08,
-              Math.min(end, Number(srcWords[idx].end) || ws + 0.35)
-            );
-      prev = we;
-      return { word: tok, start: ws, end: we };
-    });
-  }
-
-  const totalDur = end - start;
-  const weights = tokens.map((t) => Math.max(1, t.length) + 1.5);
-  const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
-  let cursor = start;
-  return tokens.map((tok, idx) => {
-    const share = (weights[idx] / weightSum) * totalDur;
-    const ws = cursor;
-    cursor = idx === tokens.length - 1 ? end : Math.min(end, cursor + share);
-    return { word: tok, start: ws, end: Math.max(ws + 0.08, cursor) };
-  });
+  return buildWordTimingsForSegment(seg, cleanFillers, language, fps);
 }
 
 function drawRoundedRect(

@@ -450,12 +450,13 @@
         : (seg.words || []);
       if (words.length === 0) return;
 
+      var frameStep = 1 / fps;
       var perWordMode = (effPreset === "typewriter" || effPreset === "box-highlight" || effPreset === "emphasis-zoom" || eff.animationStyle === "glow-highlight");
 
       if (!perWordMode || words.length === 1) {
         var clipId = "VOXCAP_" + seg.id + "_FULL";
         var sTime = Math.max(0, (Number(seg.start) || 0) + totalOffset);
-        var eTime = Math.max(sTime + 0.12, (Number(seg.end) || sTime + 0.6) + totalOffset);
+        var eTime = Math.max(sTime + frameStep, (Number(seg.end) || sTime + 0.4) + totalOffset);
         var snapped = pacing ? pacing.snapDurationAtLeastOneFrame(sTime, eTime, fps) : { start: sTime, end: eTime };
 
         drawFrameOnCanvas(canvas, ctx, {
@@ -485,12 +486,28 @@
           oldPngPath: prev ? prev.pngPath : ""
         });
       } else {
+        var wordStarts = [];
+        for (var k = 0; k < words.length; k++) {
+          var rawStart = Math.max(0, Number(words[k].start) + totalOffset);
+          var snappedStart = pacing ? pacing.snapToFrame(rawStart, fps) : rawStart;
+          if (k > 0 && snappedStart < wordStarts[k - 1] + frameStep * 0.85) {
+            var nextTick = wordStarts[k - 1] + frameStep;
+            snappedStart = pacing ? pacing.snapToFrame(nextTick, fps) : nextTick;
+          }
+          wordStarts.push(snappedStart);
+        }
+
+        var segEndRaw = Math.max(wordStarts[words.length - 1] + frameStep, (Number(words[words.length - 1].end) || Number(seg.end) || 0) + totalOffset);
+        var segEndSnapped = pacing ? pacing.snapToFrame(segEndRaw, fps) : segEndRaw;
+        if (segEndSnapped < wordStarts[words.length - 1] + frameStep * 0.85) {
+          segEndSnapped = pacing ? pacing.snapToFrame(wordStarts[words.length - 1] + frameStep, fps) : (wordStarts[words.length - 1] + frameStep);
+        }
+
         for (var wi = 0; wi < words.length; wi++) {
           var w = words[wi];
           var subId = "VOXCAP_" + seg.id + "_W" + (wi + 1);
-          var ws = Math.max(0, Number(w.start) + totalOffset);
-          var we = Math.max(ws + 0.08, Number(w.end) + totalOffset);
-          var wSnapped = pacing ? pacing.snapDurationAtLeastOneFrame(ws, we, fps) : { start: ws, end: we };
+          var ws = wordStarts[wi];
+          var we = wi < words.length - 1 ? wordStarts[wi + 1] : segEndSnapped;
 
           drawFrameOnCanvas(canvas, ctx, {
             settings: eff,
@@ -511,8 +528,8 @@
             clipName: subId,
             segmentId: seg.id,
             trackLayer: Number(seg.trackLayer) || 0,
-            startSeconds: wSnapped.start,
-            endSeconds: wSnapped.end,
+            startSeconds: ws,
+            endSeconds: we,
             animationStyle: wi === 0 ? (eff.animationStyle || "none") : "none",
             animationSpeed: Number(eff.animationSpeed) || 1.0,
             anchorY: eff.position === "top" ? 0.16 : (eff.position === "center" ? 0.5 : 0.82),

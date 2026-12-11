@@ -88,19 +88,38 @@ export function computeCaptionTextShadow(s: CaptionStyleSettings): string {
   return layers.length > 0 ? layers.join(", ") : "none";
 }
 
-/**
- * Low-GPU browser-side audio-only extractor:
- * Decodes uploaded audio/video clip into a lightweight 16kHz mono WAV base64 buffer
- * so uploads stay tiny and fast.
- */
-export async function extractLightweightMonoAudioBase64(file: File): Promise<{
+export interface AudioChunkPayload {
   audioBase64: string;
   mimeType: string;
+  windowStartSec: number;
+  windowDurationSec: number;
   durationSec: number;
   sizeKb: number;
-}> {
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Low-GPU browser-side audio-only extractor:
+ * Decodes uploaded audio/video clip into 16kHz mono PCM WAV and slices into ~20s silence-anchored
+ * windows so long files never develop cumulative Gemini timestamp drift.
+ */
+export async function extractLightweightAudioChunksBase64(
+  file: File,
+  maxChunkSec = 20
+): Promise<AudioChunkPayload[]> {
   const arrayBuffer = await file.arrayBuffer();
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
   const ctx = new AudioCtx();
 
   try {
@@ -115,37 +134,114 @@ export async function extractLightweightMonoAudioBase64(file: File): Promise<{
 
     const rendered = await offline.startRendering();
     const pcm = rendered.getChannelData(0);
-    const wavBuffer = encodeMono16BitWav(pcm, targetRate);
-    const bytes = new Uint8Array(wavBuffer);
-    let binary = "";
-    const chunkSize = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    const totalSamples = pcm.length;
+    const targetSec = maxChunkSec > 8 ? maxChunkSec : 20;
+
+    if (decoded.duration <= targetSec + 2.5) {
+      const wavBuffer = encodeMono16BitWav(pcm, targetRate);
+      const bytes = new Uint8Array(wavBuffer);
+      return [
+        {
+          audioBase64: uint8ToBase64(bytes),
+          mimeType: "audio/wav",
+          windowStartSec: 0,
+          windowDurationSec: decoded.duration,
+          durationSec: decoded.duration,
+          sizeKb: Math.round(bytes.length / 1024),
+        },
+      ];
     }
 
-    return {
-      audioBase64: btoa(binary),
-      mimeType: "audio/wav",
-      durationSec: decoded.duration,
-      sizeKb: Math.round(bytes.length / 1024),
-    };
-  } catch {
-    // Fallback: send raw file bytes if browser cannot decode container natively
-    const bytes = new Uint8Array(arrayBuffer);
-    let binary = "";
-    const chunkSize = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    const chunks: AudioChunkPayload[] = [];
+    const winHalf = Math.round(0.025 * targetRate);
+    const searchRadius = Math.round(2.5 * targetRate);
+    const step = Math.max(1, Math.round(0.02 * targetRate));
+    let cursorSample = 0;
+
+    while (cursorSample < totalSamples) {
+      const remaining = totalSamples - cursorSample;
+      let splitSample = totalSamples;
+      if (remaining > Math.round((targetSec + 2.5) * targetRate)) {
+        const ideal = cursorSample + Math.round(targetSec * targetRate);
+        const minSearch = Math.max(
+          cursorSample + Math.round(10 * targetRate),
+          ideal - searchRadius
+        );
+        const maxSearch = Math.min(
+          totalSamples - Math.round(4 * targetRate),
+          ideal + searchRadius
+        );
+        let bestSample = ideal;
+        let bestEnergy = Infinity;
+
+        for (let s = minSearch; s <= maxSearch; s += step) {
+          let energy = 0;
+          let count = 0;
+          const lo = Math.max(0, s - winHalf);
+          const hi = Math.min(totalSamples - 1, s + winHalf);
+          for (let k = lo; k <= hi; k += 4) {
+            const v = pcm[k];
+            energy += v * v;
+            count++;
+          }
+          const meanSq = count > 0 ? energy / count : Infinity;
+          if (meanSq < bestEnergy) {
+            bestEnergy = meanSq;
+            bestSample = s;
+          }
+        }
+        splitSample = bestSample;
+      }
+
+      const slice = pcm.subarray(cursorSample, splitSample);
+      const wavBuffer = encodeMono16BitWav(slice, targetRate);
+      const bytes = new Uint8Array(wavBuffer);
+      const winDur = (splitSample - cursorSample) / targetRate;
+
+      chunks.push({
+        audioBase64: uint8ToBase64(bytes),
+        mimeType: "audio/wav",
+        windowStartSec: cursorSample / targetRate,
+        windowDurationSec: winDur,
+        durationSec: decoded.duration,
+        sizeKb: Math.round(bytes.length / 1024),
+      });
+
+      cursorSample = splitSample;
     }
-    return {
-      audioBase64: btoa(binary),
-      mimeType: file.type && file.type.startsWith("audio/") ? file.type : "audio/mp3",
-      durationSec: 10,
-      sizeKb: Math.round(bytes.length / 1024),
-    };
+
+    return chunks;
+  } catch {
+    const bytes = new Uint8Array(arrayBuffer);
+    return [
+      {
+        audioBase64: uint8ToBase64(bytes),
+        mimeType:
+          file.type && file.type.startsWith("audio/") ? file.type : "audio/mp3",
+        windowStartSec: 0,
+        windowDurationSec: 0,
+        durationSec: 10,
+        sizeKb: Math.round(bytes.length / 1024),
+      },
+    ];
   } finally {
     await ctx.close();
   }
+}
+
+export async function extractLightweightMonoAudioBase64(file: File): Promise<{
+  audioBase64: string;
+  mimeType: string;
+  durationSec: number;
+  sizeKb: number;
+}> {
+  const chunks = await extractLightweightAudioChunksBase64(file, 99999);
+  return {
+    audioBase64: chunks[0]?.audioBase64 || "",
+    mimeType: chunks[0]?.mimeType || "audio/wav",
+    durationSec: chunks[0]?.durationSec || 0,
+    sizeKb: chunks[0]?.sizeKb || 0,
+  };
 }
 
 function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuffer {
@@ -185,7 +281,23 @@ function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuf
 export function snapToFrame(seconds: number, fps = 25): number {
   const safeFps = fps > 0 ? fps : 25;
   const val = Math.max(0, Number(seconds) || 0);
-  return Number((Math.round(val * safeFps) / safeFps).toFixed(4));
+  return Number((Math.round(val * safeFps) / safeFps).toFixed(6));
+}
+
+export function snapDurationAtLeastOneFrame(
+  startSec: number,
+  endSec: number,
+  fps = 25
+): { start: number; end: number } {
+  const safeFps = fps > 0 ? fps : 25;
+  const minStep = 1 / safeFps;
+  const s = snapToFrame(startSec, safeFps);
+  const rawEnd = Math.max(s + minStep, Number(endSec) || s + minStep);
+  let e = snapToFrame(rawEnd, safeFps);
+  if (e < s + minStep * 0.85) {
+    e = snapToFrame(s + minStep, safeFps);
+  }
+  return { start: s, end: e };
 }
 
 function estimateWordVisualWeight(word: string): number {
@@ -194,12 +306,177 @@ function estimateWordVisualWeight(word: string): number {
   return Math.max(1.5, stripped.length * 0.92);
 }
 
+function finalizeNonOverlappingWordList(
+  items: Array<{ word: string; start: number; end: number }>,
+  safeFps: number
+): Array<{ word: string; start: number; end: number }> {
+  const frameStep = 1 / safeFps;
+  for (let i = 0; i < items.length; i++) {
+    let ws = Math.max(0, Number(items[i].start) || 0);
+    let we = Math.max(ws + frameStep, Number(items[i].end) || ws + frameStep);
+    if (i > 0) {
+      const prev = items[i - 1];
+      if (prev.end > ws) {
+        if (ws >= prev.start + frameStep) {
+          prev.end = snapToFrame(ws, safeFps);
+        } else {
+          ws = snapToFrame(prev.start + frameStep, safeFps);
+          prev.end = ws;
+          we = Math.max(ws + frameStep, we);
+        }
+      }
+    }
+    const sn = snapDurationAtLeastOneFrame(ws, we, safeFps);
+    items[i].start = sn.start;
+    items[i].end = sn.end;
+  }
+  return items;
+}
+
+function interpolateTokensOverAnchors(
+  tokens: string[],
+  anchors: Array<{ word: string; start: number; end: number }>,
+  segStart: number,
+  segEnd: number,
+  safeFps: number
+): Array<{ word: string; start: number; end: number }> {
+  const n = tokens.length;
+  const m = anchors.length;
+  const frameStep = 1 / safeFps;
+  const out: Array<{ word: string; start: number; end: number }> = [];
+
+  if (m === 1) {
+    const a0s = Math.max(
+      0,
+      Number.isFinite(anchors[0].start) ? anchors[0].start : segStart
+    );
+    const a0e = Math.max(
+      a0s + frameStep,
+      Number.isFinite(anchors[0].end) ? anchors[0].end : segEnd
+    );
+    const weights = tokens.map((t) => estimateWordVisualWeight(t) + 1.0);
+    const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+    let cur = a0s;
+    for (let i = 0; i < n; i++) {
+      const share = (weights[i] / sumW) * (a0e - a0s);
+      const nextCur = i === n - 1 ? a0e : cur + share;
+      const sn = snapDurationAtLeastOneFrame(
+        cur,
+        Math.max(cur + frameStep, nextCur),
+        safeFps
+      );
+      out.push({ word: tokens[i], start: sn.start, end: sn.end });
+      cur = nextCur;
+    }
+    return out;
+  }
+
+  for (let k = 0; k < n; k++) {
+    const uStart = k / n;
+    const uEnd = (k + 1) / n;
+    const idxS = Math.min(m - 1, Math.floor(uStart * m));
+    const idxE = Math.min(m - 1, Math.max(idxS, Math.ceil(uEnd * m) - 1));
+    const fracS = uStart * m - idxS;
+    const fracE = uEnd * m - idxE;
+    let sTime =
+      anchors[idxS].start +
+      Math.max(0, Math.min(1, fracS)) *
+        Math.max(frameStep, anchors[idxS].end - anchors[idxS].start);
+    let eTime =
+      anchors[idxE].start +
+      Math.max(0, Math.min(1, fracE)) *
+        Math.max(frameStep, anchors[idxE].end - anchors[idxE].start);
+    if (k === 0) sTime = anchors[0].start;
+    if (k === n - 1) eTime = Math.max(sTime + frameStep, anchors[m - 1].end);
+    const sn = snapDurationAtLeastOneFrame(
+      sTime,
+      Math.max(sTime + frameStep, eTime),
+      safeFps
+    );
+    out.push({ word: tokens[k], start: sn.start, end: sn.end });
+  }
+  return finalizeNonOverlappingWordList(out, safeFps);
+}
+
+export function buildWordTimingsForSegment(
+  seg: CaptionSegment,
+  cleanFillers: boolean,
+  language: CaptionLanguage = "si",
+  fps = 25
+): Array<{ word: string; start: number; end: number }> {
+  const safeFps = fps > 0 ? fps : 25;
+  const frameStep = 1 / safeFps;
+  const rawText = String(seg.text || "").trim();
+  const cleaned = cleanFillers ? cleanCaptionFillerWords(rawText, language) : rawText;
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  const segStart = Math.max(0, Number(seg.start) || 0);
+  const segEnd = Math.max(
+    segStart + frameStep,
+    Number(seg.end) || segStart + tokens.length * 0.28
+  );
+  const srcWords = Array.isArray(seg.words) ? seg.words : [];
+
+  if (srcWords.length > 0) {
+    const cleanedWords = srcWords
+      .map((w) => {
+        const word = cleanFillers
+          ? cleanCaptionFillerWords(String(w.word || ""), language)
+          : String(w.word || "").trim();
+        const ws = Math.max(0, Number(w.start));
+        const we = Math.max(ws + frameStep, Number(w.end));
+        return { word, start: ws, end: we };
+      })
+      .filter(
+        (w) =>
+          w.word.length > 0 && Number.isFinite(w.start) && Number.isFinite(w.end)
+      );
+
+    if (cleanedWords.length === tokens.length) {
+      const exactList = cleanedWords.map((w, wi) => ({
+        word: tokens[wi],
+        start: Math.max(0, w.start),
+        end: Math.max(w.start + frameStep, w.end),
+      }));
+      return finalizeNonOverlappingWordList(exactList, safeFps);
+    }
+
+    if (cleanedWords.length > 0) {
+      return interpolateTokensOverAnchors(
+        tokens,
+        cleanedWords,
+        segStart,
+        segEnd,
+        safeFps
+      );
+    }
+  }
+
+  const totalDur = Math.max(frameStep * tokens.length, segEnd - segStart);
+  const weights = tokens.map((w) => estimateWordVisualWeight(w) + 1.1);
+  const sumWeights = weights.reduce((acc, v) => acc + v, 0) || 1;
+  let cursor = segStart;
+  const normalized = tokens.map((word, idx) => {
+    const share = (weights[idx] / sumWeights) * totalDur;
+    const sTime = cursor;
+    cursor = idx === tokens.length - 1 ? Math.max(sTime + frameStep, segEnd) : cursor + share;
+    const sn = snapDurationAtLeastOneFrame(
+      sTime,
+      Math.max(sTime + frameStep, cursor),
+      safeFps
+    );
+    return { word, start: sn.start, end: sn.end };
+  });
+  return finalizeNonOverlappingWordList(normalized, safeFps);
+}
+
 export function assignMultiTrackLayers(segments: CaptionSegment[]): CaptionSegment[] {
   let track0End = -1;
   return (segments || []).map((seg) => {
     const s = Math.max(0, Number(seg.start) || 0);
-    const e = Math.max(s + 0.12, Number(seg.end) || s + 0.5);
-    const layer: 0 | 1 = s < track0End - 0.008 ? 1 : 0;
+    const e = Math.max(s + 0.02, Number(seg.end) || s + 0.25);
+    const layer: 0 | 1 = s < track0End - 0.004 ? 1 : 0;
     if (layer === 0) {
       track0End = e;
     }
@@ -244,70 +521,23 @@ export function paceCaptionSegments(
 
   for (const seg of rawSegments || []) {
     if (!seg) continue;
-    const segStart = Math.max(0, Number(seg.start) || 0);
-    const segEnd = Math.max(segStart + 0.2, Number(seg.end) || segStart + 1.2);
-    const rawText = String(seg.text || "").trim();
-    const cleaned = cleanFillers ? cleanCaptionFillerWords(rawText, language) : rawText;
-    const tokens = cleaned.split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) continue;
-
-    let wordTimings: Array<{ word: string; start: number; end: number }> = [];
-    const srcWords = Array.isArray(seg.words) ? seg.words : [];
-
-    if (srcWords.length > 0) {
-      const cleanedWords = srcWords
-        .map((w) => ({
-          word: cleanFillers
-            ? cleanCaptionFillerWords(String(w.word || ""), language)
-            : String(w.word || "").trim(),
-          start: Number(w.start),
-          end: Number(w.end),
-        }))
-        .filter((w) => w.word.length > 0 && !Number.isNaN(w.start) && !Number.isNaN(w.end));
-
-      if (cleanedWords.length === tokens.length) {
-        let prevEnd = segStart;
-        wordTimings = cleanedWords.map((w, wi) => {
-          const ws = Math.max(prevEnd, Math.min(segEnd - 0.05, w.start));
-          const we =
-            wi === cleanedWords.length - 1
-              ? Math.max(ws + 0.08, segEnd)
-              : Math.max(ws + 0.08, Math.min(segEnd, w.end));
-          prevEnd = we;
-          return {
-            word: tokens[wi],
-            start: snapToFrame(ws, fps),
-            end: snapToFrame(we, fps),
-          };
-        });
-      }
-    }
-
-    if (wordTimings.length !== tokens.length) {
-      const totalDur = segEnd - segStart;
-      const weights = tokens.map((w) => estimateWordVisualWeight(w) + 1.4);
-      const sumWeights = weights.reduce((acc, v) => acc + v, 0) || 1;
-      let cursor = segStart;
-      wordTimings = tokens.map((word, idx) => {
-        const share = (weights[idx] / sumWeights) * totalDur;
-        const wStart = snapToFrame(cursor, fps);
-        cursor = idx === tokens.length - 1 ? segEnd : Math.min(segEnd, cursor + share);
-        const wEnd = snapToFrame(Math.max(wStart + 0.08, cursor), fps);
-        return { word, start: wStart, end: wEnd };
-      });
-    }
+    const wordTimings = buildWordTimingsForSegment(seg, cleanFillers, language, fps);
+    if (wordTimings.length === 0) continue;
 
     let chunk: Array<{ word: string; start: number; end: number }> = [];
     let chunkWeight = 0;
 
     const flush = () => {
       if (chunk.length === 0) return;
-      const cStart = snapToFrame(chunk[0].start, fps);
-      const cEnd = snapToFrame(Math.max(cStart + 0.16, chunk[chunk.length - 1].end), fps);
+      const snapped = snapDurationAtLeastOneFrame(
+        chunk[0].start,
+        chunk[chunk.length - 1].end,
+        fps
+      );
       out.push({
         id: `seg-${counter++}`,
-        start: cStart,
-        end: cEnd,
+        start: snapped.start,
+        end: snapped.end,
         speaker: seg.speaker || "",
         text: chunk.map((w) => w.word).join(" "),
         words: [...chunk],
@@ -325,7 +555,7 @@ export function paceCaptionSegments(
         const endsClause = /[.!?…෴]$/.test(prev.word);
         const endsSoft = /[,;:]$/.test(prev.word) && chunk.length >= 2;
         const exceeds = chunkWeight + wWeight > maxChars || chunk.length >= maxWords;
-        if (pauseGap >= 0.28 || endsClause || (endsSoft && chunkWeight >= maxChars * 0.55) || exceeds) {
+        if (pauseGap >= 0.20 || endsClause || (endsSoft && chunkWeight >= maxChars * 0.55) || exceeds) {
           flush();
         }
       }

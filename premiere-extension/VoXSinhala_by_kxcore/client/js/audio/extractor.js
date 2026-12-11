@@ -147,13 +147,25 @@
       var tempDir = path.join(os.tmpdir(), "VoXSinhala_by_kxcore");
       if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
 
-      var outFile = path.join(tempDir, "vox_extract_" + Date.now() + ".mp3");
+      var outFile = path.join(tempDir, "vox_extract_" + Date.now() + ".wav");
       var ffmpegBin = resolveFfmpegBinary(options.extensionRoot || "", options.ffmpegPath);
 
+      // Sample-accurate seeking: coarse fast jump to (startSec - 3s) before -i,
+      // then sample-exact -ss and -t AFTER -i into uncompressed 16kHz mono PCM WAV (zero encoder delay).
       var args = ["-y"];
-      if (startSec > 0) args.push("-ss", String(startSec.toFixed(3)));
-      if (hasDur) args.push("-t", String(durationSec.toFixed(3)));
-      args.push("-i", mediaPath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "24k", "-f", "mp3", outFile);
+      var coarseSec = startSec > 3.0 ? (startSec - 3.0) : 0;
+      var fineSec = startSec - coarseSec;
+      if (coarseSec > 0) {
+        args.push("-ss", String(coarseSec.toFixed(6)));
+      }
+      args.push("-i", mediaPath);
+      if (fineSec > 0.0005) {
+        args.push("-ss", String(fineSec.toFixed(6)));
+      }
+      if (hasDur) {
+        args.push("-t", String(durationSec.toFixed(6)));
+      }
+      args.push("-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", outFile);
 
       var settled = false;
       var activeProc = null;
@@ -190,11 +202,13 @@
           settled = true;
           if (signal) signal.removeEventListener("abort", onAbort);
           var okBytes = false;
-          try { okBytes = fs.existsSync(outFile) && fs.statSync(outFile).size > 0; } catch (e) {}
+          try { okBytes = fs.existsSync(outFile) && fs.statSync(outFile).size > 44; } catch (e) {}
           if (code === 0 && okBytes) {
+            var durMeasured = measureWavDurationSeconds(outFile);
             resolve({
               audioFilePath: outFile,
-              mimeType: "audio/mp3",
+              mimeType: "audio/wav",
+              durationSec: durMeasured > 0 ? durMeasured : durationSec,
               cleanup: function () {
                 try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile); } catch (e2) {}
               }
@@ -209,9 +223,174 @@
     });
   }
 
+  function parseWavDataLayout(buf) {
+    if (!buf || buf.length < 44) return null;
+    if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return null;
+    var offset = 12;
+    var sampleRate = 16000;
+    var channels = 1;
+    var bitsPerSample = 16;
+    var dataStart = -1;
+    var dataSize = 0;
+
+    while (offset + 8 <= buf.length) {
+      var chunkId = buf.toString("ascii", offset, offset + 4);
+      var chunkSize = buf.readUInt32LE(offset + 4);
+      var bodyStart = offset + 8;
+      if (chunkId === "fmt " && chunkSize >= 16 && bodyStart + 16 <= buf.length) {
+        channels = buf.readUInt16LE(bodyStart + 2);
+        sampleRate = buf.readUInt32LE(bodyStart + 4);
+        bitsPerSample = buf.readUInt16LE(bodyStart + 14);
+      } else if (chunkId === "data") {
+        dataStart = bodyStart;
+        dataSize = Math.min(chunkSize, buf.length - bodyStart);
+        break;
+      }
+      offset = bodyStart + chunkSize + (chunkSize % 2);
+    }
+
+    if (dataStart < 0 || dataSize <= 0) return null;
+    var bytesPerSample = Math.max(1, Math.floor((bitsPerSample / 8) * channels));
+    var totalSamples = Math.floor(dataSize / bytesPerSample);
+    return {
+      sampleRate: sampleRate || 16000,
+      channels: channels || 1,
+      bitsPerSample: bitsPerSample || 16,
+      bytesPerSample: bytesPerSample,
+      dataStart: dataStart,
+      dataSize: totalSamples * bytesPerSample,
+      totalSamples: totalSamples
+    };
+  }
+
+  function measureWavDurationSeconds(wavPath) {
+    if (!fs || !wavPath) return 0;
+    try {
+      var buf = fs.readFileSync(wavPath);
+      var layout = parseWavDataLayout(buf);
+      if (!layout || !layout.sampleRate) return 0;
+      return layout.totalSamples / layout.sampleRate;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function buildPcm16WavBuffer(pcmSlice, sampleRate, channels) {
+    var hdr = Buffer.alloc(44);
+    var ch = channels || 1;
+    var sr = sampleRate || 16000;
+    var byteRate = sr * ch * 2;
+    hdr.write("RIFF", 0, 4, "ascii");
+    hdr.writeUInt32LE(36 + pcmSlice.length, 4);
+    hdr.write("WAVE", 8, 4, "ascii");
+    hdr.write("fmt ", 12, 4, "ascii");
+    hdr.writeUInt32LE(16, 16);
+    hdr.writeUInt16LE(1, 20);
+    hdr.writeUInt16LE(ch, 22);
+    hdr.writeUInt32LE(sr, 24);
+    hdr.writeUInt32LE(byteRate, 28);
+    hdr.writeUInt16LE(ch * 2, 32);
+    hdr.writeUInt16LE(16, 34);
+    hdr.write("data", 36, 4, "ascii");
+    hdr.writeUInt32LE(pcmSlice.length, 40);
+    return Buffer.concat([hdr, pcmSlice]);
+  }
+
+  /**
+   * Splits a WAV file into ~20s silence-anchored windows so Gemini word timestamps
+   * never accumulate long-audio drift. Each chunk preserves exact sample-level windowStartSec.
+   */
+  function splitWavIntoSyncChunks(wavPath, maxChunkSec) {
+    var targetSec = Number(maxChunkSec) > 8 ? Number(maxChunkSec) : 20;
+    if (!fs || !path || !os || !wavPath || !fs.existsSync(wavPath)) {
+      return [{ audioFilePath: wavPath, mimeType: "audio/wav", windowStartSec: 0, windowDurationSec: 0, cleanup: function () {} }];
+    }
+
+    var buf = fs.readFileSync(wavPath);
+    var layout = parseWavDataLayout(buf);
+    if (!layout || layout.bitsPerSample !== 16) {
+      var fallbackDur = measureWavDurationSeconds(wavPath);
+      return [{ audioFilePath: wavPath, mimeType: "audio/wav", windowStartSec: 0, windowDurationSec: fallbackDur, cleanup: function () {} }];
+    }
+
+    var totalDur = layout.totalSamples / layout.sampleRate;
+    if (totalDur <= targetSec + 2.5) {
+      return [{ audioFilePath: wavPath, mimeType: "audio/wav", windowStartSec: 0, windowDurationSec: totalDur, cleanup: function () {} }];
+    }
+
+    var tempDir = path.join(os.tmpdir(), "VoXSinhala_by_kxcore");
+    if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+
+    var sr = layout.sampleRate;
+    var bps = layout.bytesPerSample;
+    var totalSamples = layout.totalSamples;
+    var winHalfSamples = Math.round(0.025 * sr); // 50ms RMS window
+    var searchRadiusSamples = Math.round(2.5 * sr);
+
+    var chunks = [];
+    var cursorSample = 0;
+    var chunkIndex = 0;
+
+    while (cursorSample < totalSamples) {
+      var remainingSamples = totalSamples - cursorSample;
+      var splitSample = totalSamples;
+
+      if (remainingSamples > Math.round((targetSec + 2.5) * sr)) {
+        var ideal = cursorSample + Math.round(targetSec * sr);
+        var minSearch = Math.max(cursorSample + Math.round(10 * sr), ideal - searchRadiusSamples);
+        var maxSearch = Math.min(totalSamples - Math.round(4 * sr), ideal + searchRadiusSamples);
+        var bestSample = ideal;
+        var bestEnergy = Infinity;
+        var step = Math.max(1, Math.round(0.02 * sr));
+
+        for (var s = minSearch; s <= maxSearch; s += step) {
+          var energy = 0;
+          var count = 0;
+          var lo = Math.max(0, s - winHalfSamples);
+          var hi = Math.min(totalSamples - 1, s + winHalfSamples);
+          for (var k = lo; k <= hi; k += 4) {
+            var val = buf.readInt16LE(layout.dataStart + k * bps);
+            energy += val * val;
+            count++;
+          }
+          var meanSq = count > 0 ? (energy / count) : Infinity;
+          if (meanSq < bestEnergy) {
+            bestEnergy = meanSq;
+            bestSample = s;
+          }
+        }
+        splitSample = bestSample;
+      }
+
+      var byteFrom = layout.dataStart + cursorSample * bps;
+      var byteTo = layout.dataStart + splitSample * bps;
+      var pcmSlice = buf.slice(byteFrom, byteTo);
+      var chunkPath = path.join(tempDir, "vox_chunk_" + Date.now() + "_" + (chunkIndex++) + ".wav");
+      fs.writeFileSync(chunkPath, buildPcm16WavBuffer(pcmSlice, sr, layout.channels));
+
+      chunks.push({
+        audioFilePath: chunkPath,
+        mimeType: "audio/wav",
+        windowStartSec: cursorSample / sr,
+        windowDurationSec: (splitSample - cursorSample) / sr,
+        cleanup: (function (p) {
+          return function () {
+            try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (e) {}
+          };
+        })(chunkPath)
+      });
+
+      cursorSample = splitSample;
+    }
+
+    return chunks;
+  }
+
   window.VoxAudioExtractor = {
     normalizeFsPath: normalizeFsPath,
     resolveFfmpegBinary: resolveFfmpegBinary,
-    extractAudioOnly: extractAudioOnly
+    extractAudioOnly: extractAudioOnly,
+    splitWavIntoSyncChunks: splitWavIntoSyncChunks,
+    measureWavDurationSeconds: measureWavDurationSeconds
   };
 })();

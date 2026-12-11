@@ -72,13 +72,21 @@
     }
   }
 
+  function formatFpsDisplay(fps) {
+    var val = Number(fps) > 0 ? Number(fps) : 25;
+    if (Math.abs(val - 23.976) < 0.01) return "23.976";
+    if (Math.abs(val - 29.97) < 0.01) return "29.97";
+    if (Math.abs(val - 59.94) < 0.01) return "59.94";
+    return Math.abs(val - Math.round(val)) < 0.01 ? String(Math.round(val)) : val.toFixed(2);
+  }
+
   function formatSyncReadout(msVal, fps) {
     var safeFps = Number(fps) > 0 ? Number(fps) : 25;
     var ms = Math.round(Number(msVal) || 0);
     var frames = Math.round((ms / 1000) * safeFps);
     var signMs = ms >= 0 ? "+" : "";
     var signFr = frames >= 0 ? "+" : "";
-    return signMs + ms + "ms (" + signFr + frames + "f @ " + safeFps + "fps)";
+    return signMs + ms + "ms (" + signFr + frames + "f @ " + formatFpsDisplay(safeFps) + "fps)";
   }
 
   window.VoxLiquidControls = {

@@ -19,7 +19,7 @@ import {
 import {
   assignMultiTrackLayers,
   buildSrtString,
-  extractLightweightMonoAudioBase64,
+  extractLightweightAudioChunksBase64,
   paceCaptionSegments,
 } from "./utils/captions";
 import {
@@ -797,35 +797,83 @@ export default function App() {
       setStatusMessage("Extracting lightweight 16kHz mono audio...");
 
       try {
-        const extracted = await extractLightweightMonoAudioBase64(localMediaFile);
-        setProgress(58);
-        setStatusMessage(`Transcribing via ${selectedModel}...`);
+        const chunks = await extractLightweightAudioChunksBase64(localMediaFile, 20);
+        const frameStep = 1 / seqFps;
+        const combinedRaw: CaptionSegment[] = [];
 
-        const res = await fetch("/api/transcribe", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            audioBase64: extracted.audioBase64,
-            mimeType: extracted.mimeType,
-            cleanFillers,
-            autoCodeSwitch,
-            aspectCategory: effectiveAspect,
-            maxLines: settings.maxLines,
-            pacingMode,
-            fps: seqFps,
-            model: selectedModel,
-            language,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || "Transcription failed.");
+        for (let ci = 0; ci < chunks.length; ci++) {
+          const ch = chunks[ci];
+          const pct = 35 + Math.round(((ci + 0.5) / chunks.length) * 55);
+          setProgress(pct);
+          setStatusMessage(
+            `Syncing speech via ${selectedModel}${
+              chunks.length > 1 ? ` · Part ${ci + 1}/${chunks.length}` : ""
+            }...`
+          );
+
+          const res = await fetch("/api/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              audioBase64: ch.audioBase64,
+              mimeType: ch.mimeType,
+              windowDurationSec: ch.windowDurationSec,
+              cleanFillers,
+              autoCodeSwitch,
+              aspectCategory: effectiveAspect,
+              maxLines: settings.maxLines,
+              pacingMode,
+              fps: seqFps,
+              model: selectedModel,
+              language,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) {
+            throw new Error(data.error || "Transcription failed.");
+          }
+
+          const rawList = Array.isArray(data.rawSegments) ? data.rawSegments : [];
+          for (const rs of rawList) {
+            const segStart = Math.max(0, ch.windowStartSec + (Number(rs.start) || 0));
+            const segEnd = Math.max(
+              segStart + frameStep,
+              ch.windowStartSec + (Number(rs.end) || 0)
+            );
+            combinedRaw.push({
+              id: `raw-${combinedRaw.length + 1}`,
+              start: Number(segStart.toFixed(6)),
+              end: Number(segEnd.toFixed(6)),
+              speaker: rs.speaker || "",
+              text: String(rs.text || ""),
+              words: Array.isArray(rs.words)
+                ? rs.words.map((w: { word: string; start: number; end: number }) => {
+                    const ws = Math.max(0, ch.windowStartSec + (Number(w.start) || 0));
+                    const we = Math.max(
+                      ws + frameStep,
+                      ch.windowStartSec + (Number(w.end) || 0)
+                    );
+                    return {
+                      word: w.word,
+                      start: Number(ws.toFixed(6)),
+                      end: Number(we.toFixed(6)),
+                    };
+                  })
+                : [],
+            });
+          }
         }
 
-        const nextSegs = assignMultiTrackLayers(
-          Array.isArray(data.segments) ? data.segments : []
-        );
+        combinedRaw.sort((a, b) => a.start - b.start);
+        const nextSegs = paceCaptionSegments(combinedRaw, {
+          language,
+          cleanFillers,
+          aspectCategory: effectiveAspect,
+          maxLines: settings.maxLines,
+          pacingMode,
+          fps: seqFps,
+        });
         setSegments(nextSegs);
         setHasGenerated(true);
         setClipOverrides({});

@@ -120,11 +120,19 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
       : -1;
     let idx = segments.findIndex((s) => {
       const st = Math.max(0, s.start + offset);
-      const en = Math.max(st + 0.16, s.end + offset);
+      const en = Math.max(st + 0.04, s.end + offset);
       return playheadTime >= st && playheadTime <= en;
     });
     if (idx < 0) {
-      idx = byId >= 0 ? byId : 0;
+      if (isPlaying || playheadTime > 0.001) {
+        if (!isPlaying && byId >= 0) {
+          idx = byId;
+        } else {
+          return null;
+        }
+      } else {
+        idx = byId >= 0 ? byId : 0;
+      }
     }
     const seg = segments[idx];
     return { seg, index: idx };
@@ -132,6 +140,7 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
     segments,
     primarySelectedId,
     playheadTime,
+    isPlaying,
     settings.timingOffset,
     settings.syncOffsetMs,
   ]);
@@ -158,7 +167,7 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
     }
 
     const { seg } = activeSegmentInfo;
-    const words = buildSegmentWordTimings(seg, cleanFillers, language);
+    const words = buildSegmentWordTimings(seg, cleanFillers, language, seqFps);
     if (words.length === 0) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       return;
@@ -168,11 +177,15 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
       (Number(effectiveSettings.timingOffset) || 0) +
       (Number(effectiveSettings.syncOffsetMs) || 0) / 1000;
     const localTime = Math.max(0, playheadTime - offset);
+    const insideActiveSeg =
+      localTime >= seg.start - 0.02 && localTime <= seg.end + 0.02;
     let activeWordIdx = -1;
     let visibleCount = words.length;
 
     if (effectivePresetId === "typewriter") {
-      visibleCount = words.filter((w) => localTime >= w.start).length || 1;
+      visibleCount = insideActiveSeg
+        ? words.filter((w) => localTime >= w.start).length || 1
+        : words.length;
       activeWordIdx = Math.max(0, visibleCount - 1);
     } else if (
       effectiveSettings.animationStyle === "glow-highlight" ||
@@ -182,7 +195,7 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
       activeWordIdx = words.findIndex(
         (w) => localTime >= w.start && localTime <= w.end
       );
-      if (activeWordIdx < 0) {
+      if (activeWordIdx < 0 && !isPlaying && !insideActiveSeg) {
         activeWordIdx = Math.min(words.length - 1, Math.floor(words.length / 2));
       }
     }
@@ -214,7 +227,7 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
       words,
       activeWordIdx,
       visibleCount,
-      localTimeSec: localTime,
+      localTimeSec: insideActiveSeg ? localTime : undefined,
       autoCodeSwitch,
       loadedFonts,
       previewScale,
@@ -233,6 +246,7 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
     loadedFonts,
     playheadTime,
     canvasDims,
+    seqFps,
   ]);
 
   useEffect(() => {
@@ -306,7 +320,17 @@ export const LivePreviewMonitor: React.FC<LivePreviewMonitorProps> = ({
 
         <div className="flex items-center gap-1.5">
           <span className="font-mono-tabular text-[10px] px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/[0.10] text-white/75">
-            {effectiveAspect} · {seqFps}fps
+            {effectiveAspect} ·{" "}
+            {Math.abs(seqFps - 23.976) < 0.01
+              ? "23.976"
+              : Math.abs(seqFps - 29.97) < 0.01
+              ? "29.97"
+              : Math.abs(seqFps - 59.94) < 0.01
+              ? "59.94"
+              : Math.abs(seqFps - Math.round(seqFps)) < 0.01
+              ? String(Math.round(seqFps))
+              : seqFps.toFixed(2)}
+            fps
           </span>
           <button
             type="button"

@@ -96,6 +96,24 @@ async function startServer() {
     }
   });
 
+  function parseTimestampSec(val: unknown): number {
+    if (typeof val === "number") return Number.isFinite(val) ? val : NaN;
+    const s = String(val ?? "").trim();
+    if (!s) return NaN;
+    if (/^\d+(\.\d+)?$/.test(s)) return parseFloat(s);
+    const parts = s.split(":");
+    if (parts.length === 2 || parts.length === 3) {
+      let secs = 0;
+      for (const p of parts) {
+        const n = parseFloat(p.replace(",", "."));
+        if (Number.isNaN(n)) return NaN;
+        secs = secs * 60 + n;
+      }
+      return secs;
+    }
+    return NaN;
+  }
+
   // Server-side Gemini speech transcription & word-level alignment
   app.post("/api/transcribe", async (req, res) => {
     const ai = getGeminiClient();
@@ -115,6 +133,7 @@ async function startServer() {
       maxLines = 2,
       pacingMode = "adaptive",
       fps = 25,
+      windowDurationSec = 0,
       model = DEFAULT_GEMINI_MODEL,
       language = "si",
     } = req.body ?? {};
@@ -124,6 +143,9 @@ async function startServer() {
 
     const lang: CaptionLang = language === "en" || language === "ta" ? language : "si";
     const selectedModel = normalizeGeminiModelId(model);
+    const safeFps = Number(fps) > 0 ? Number(fps) : 25;
+    const minStep = 1 / safeFps;
+    const winDur = Number(windowDurationSec) > 0 ? Number(windowDurationSec) : 0;
 
     const alignmentSchema = {
       type: Type.OBJECT,
@@ -160,7 +182,7 @@ async function startServer() {
     try {
       const audioPart = {
         inlineData: {
-          mimeType: typeof mimeType === "string" && mimeType.startsWith("audio/") ? mimeType : "audio/mp3",
+          mimeType: typeof mimeType === "string" && mimeType.startsWith("audio/") ? mimeType : "audio/wav",
           data: audioBase64,
         },
       };
@@ -176,8 +198,17 @@ async function startServer() {
           ? "Transcribe the spoken Tamil speech in this audio accurately into clean Tamil Unicode script (தமிழ் யூனிகோட்) with natural punctuation." + codeSwitchRule
           : "Transcribe the spoken Sinhala speech in this audio accurately into clean Sinhala Unicode script (සිංහල යුනිකෝඩ්) with natural punctuation." + codeSwitchRule;
 
+      const durNote =
+        winDur > 0
+          ? ` This audio clip duration is exactly ${winDur.toFixed(2)} seconds; all timestamps MUST lie strictly within 0.00 to ${winDur.toFixed(2)}.`
+          : "";
+
+      const syncRule =
+        "SYNC PRECISION RULE: Measure every `start` and `end` strictly in elapsed decimal seconds starting from 0.00 at the exact start of this audio file (preserve any leading silence before speech starts). Record true acoustic word onset and offset in `words`: short rapid words MUST keep their real brief duration (e.g., 0.08s-0.18s). NEVER space words uniformly, NEVER invent minimum padding, and NEVER let timestamps drift late." +
+        durNote;
+
       const defaultSpeaker = lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1";
-      let parsedRawSegments: Array<{ start?: number; end?: number; speaker?: string; text?: string; words?: Array<{ word: string; start: number; end: number }> }> = [];
+      let parsedRawSegments: Array<{ start?: unknown; end?: unknown; speaker?: string; text?: string; words?: Array<{ word: string; start: unknown; end: unknown }> }> = [];
 
       if (selectedModel === "gemini-3.5-transcribe") {
         // Pass 1: Speech transcription
@@ -187,7 +218,7 @@ async function startServer() {
         });
         const rawText = (transcribeRes.text ?? "").trim();
         if (!rawText) {
-          throw new Error("Gemini speech transcription returned empty text.");
+          return res.json({ ok: true, model: selectedModel, language: lang, segments: [], rawSegments: [] });
         }
 
         // Pass 2: Audio-grounded word-level timestamps
@@ -202,13 +233,14 @@ async function startServer() {
                     "You are an expert speech-to-timestamp aligner and broadcast captioner.",
                     langPrompt,
                     "Group segments along natural spoken phrases and speech pauses (do NOT artificially slice into rigid 3-word groups).",
-                    "Provide exact start and end timestamps in seconds for each phrase AND every spoken word in `words`.",
+                    syncRule,
                     `Verbatim speech reference: ${rawText}`,
                   ].join(" "),
                 },
               ],
             },
             config: {
+              temperature: 0,
               responseMimeType: "application/json",
               responseSchema: alignmentSchema,
             },
@@ -219,7 +251,7 @@ async function startServer() {
           parsedRawSegments = [
             {
               start: 0,
-              end: Math.max(1.2, rawText.split(/\s+/).length * 0.42),
+              end: winDur > 0 ? winDur : Math.max(0.5, rawText.split(/\s+/).length * 0.34),
               speaker: defaultSpeaker,
               text: rawText,
               words: [],
@@ -237,12 +269,13 @@ async function startServer() {
                   "You are an expert multilingual broadcast captioner and speech-to-text engine.",
                   langPrompt,
                   "Group segments naturally around spoken phrases, punctuation, and pauses (never artificially chop into fixed 3-word blocks).",
-                  "Provide exact start and end timestamps in seconds and accurate word-level timings in `words`.",
+                  syncRule,
                 ].join(" "),
               },
             ],
           },
           config: {
+            temperature: 0,
             responseMimeType: "application/json",
             responseSchema: alignmentSchema,
           },
@@ -251,18 +284,38 @@ async function startServer() {
         parsedRawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
       }
 
+      const maxBound = winDur > 0 ? winDur : Infinity;
+
       const rawSegments = parsedRawSegments
         .map((seg, idx) => {
-          const text = (seg.text ?? "").trim();
-          const start = Math.max(0, Number(seg.start) || 0);
-          const end = Math.max(start + 0.2, Number(seg.end) || start + 1.4);
+          const text = String(seg.text ?? "").trim();
+          const sRaw = parseTimestampSec(seg.start);
+          const eRaw = parseTimestampSec(seg.end);
+          let start = Math.max(0, Math.min(maxBound - minStep, Number.isFinite(sRaw) ? sRaw : 0));
+          let end = Math.max(start + minStep, Math.min(maxBound, Number.isFinite(eRaw) ? eRaw : start + 0.4));
+          const cleanWords: Array<{ word: string; start: number; end: number }> = [];
+          if (Array.isArray(seg.words)) {
+            for (const w of seg.words) {
+              const wt = String(w.word ?? "").trim();
+              if (!wt) continue;
+              const wsRaw = parseTimestampSec(w.start);
+              const weRaw = parseTimestampSec(w.end);
+              const ws = Number.isFinite(wsRaw) ? Math.max(0, Math.min(maxBound - minStep, wsRaw)) : start;
+              const we = Number.isFinite(weRaw) ? Math.max(ws + minStep, Math.min(maxBound, weRaw)) : ws + minStep;
+              cleanWords.push({ word: wt, start: ws, end: we });
+            }
+          }
+          if (cleanWords.length > 0) {
+            start = Math.min(start, cleanWords[0].start);
+            end = Math.max(end, cleanWords[cleanWords.length - 1].end);
+          }
           return {
             id: `raw-${idx + 1}`,
             start,
-            end,
+            end: Math.max(start + minStep, end),
             speaker: seg.speaker || defaultSpeaker,
             text,
-            words: Array.isArray(seg.words) ? seg.words : [],
+            words: cleanWords,
           };
         })
         .filter((s) => s.text.length > 0);
@@ -273,7 +326,7 @@ async function startServer() {
         aspectCategory: aspectCategory === "9:16" || aspectCategory === "1:1" ? aspectCategory : "16:9",
         maxLines: maxLines === 1 ? 1 : 2,
         pacingMode: pacingMode === "tight" || pacingMode === "wide" ? pacingMode : "adaptive",
-        fps: Number(fps) > 0 ? Number(fps) : 25,
+        fps: safeFps,
       });
 
       res.json({ ok: true, model: selectedModel, language: lang, segments, rawSegments });

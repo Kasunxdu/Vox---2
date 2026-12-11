@@ -195,20 +195,33 @@ $._VOX = (function () {
     return "16:9";
   }
 
-  function voxGetSequenceFps(seq) {
-    var fps = 25;
+  function voxGetSequenceTimebase(seq) {
     try {
       if (seq && seq.timebase) {
         var tb = parseFloat(seq.timebase);
         if (isFinite(tb) && tb > 0) {
-          var computed = Math.round((VOX_TICKS_PER_SEC / tb) * 100) / 100;
-          if (isFinite(computed) && computed > 0) {
-            fps = computed;
-          }
+          return tb;
         }
       }
-    } catch (eFps) {}
-    return fps;
+    } catch (eTb) {}
+    return VOX_TICKS_PER_SEC / 25;
+  }
+
+  function voxGetSequenceFps(seq) {
+    var tb = voxGetSequenceTimebase(seq);
+    var computed = VOX_TICKS_PER_SEC / tb;
+    if (isFinite(computed) && computed > 0) {
+      return computed;
+    }
+    return 25;
+  }
+
+  function voxFormatDisplayFps(exactFps) {
+    var f = Number(exactFps) || 25;
+    if (Math.abs(f - 23.976023976) < 0.01) return 23.976;
+    if (Math.abs(f - 29.97002997) < 0.01) return 29.97;
+    if (Math.abs(f - 59.94005994) < 0.01) return 59.94;
+    return Math.round(f * 1000) / 1000;
   }
 
   function voxTicksOrTimeToSeconds(val) {
@@ -381,6 +394,8 @@ $._VOX = (function () {
         frameHeight: dims.height,
         aspectCategory: voxGetAspectCategory(dims.width, dims.height),
         fps: fps,
+        displayFps: voxFormatDisplayFps(fps),
+        timebaseTicks: voxGetSequenceTimebase(seq),
         videoTrackCount: seq.videoTracks ? Number(seq.videoTracks.numTracks) : 0
       });
     } catch (err) {
@@ -443,7 +458,7 @@ $._VOX = (function () {
         }
 
         var rawSelected = [];
-        var dedupMap = {};
+        var spanMap = {};
         for (var i = 0; i < selection.length; i++) {
           var item = selection[i];
           if (!item || !item.projectItem) {
@@ -463,28 +478,42 @@ $._VOX = (function () {
           var sOut = item.outPoint ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.outPoint), 0) : 0;
           var tlStart = item.start ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.start), 0) : 0;
           var tlEnd = item.end ? voxFiniteNumber(voxTicksOrTimeToSeconds(item.end), 0) : 0;
-          var rawDur = (tlEnd > tlStart) ? (tlEnd - tlStart) : (sOut > sIn ? (sOut - sIn) : 0.1);
-          var dur = Math.max(0.1, voxFiniteNumber(rawDur, 0.1));
+          var tlDur = (tlEnd > tlStart) ? (tlEnd - tlStart) : (sOut > sIn ? (sOut - sIn) : 0.1);
+          var srcDur = (sOut > sIn) ? (sOut - sIn) : tlDur;
+          var speedRatio = (tlDur > 0.05 && srcDur > 0.05) ? (srcDur / tlDur) : 1.0;
+          if (!isFinite(speedRatio) || speedRatio <= 0.05 || speedRatio > 20) {
+            speedRatio = 1.0;
+          }
+          var dur = Math.max(0.1, voxFiniteNumber(srcDur, 0.1));
           if (tlEnd <= tlStart) {
-            tlEnd = tlStart + dur;
+            tlEnd = tlStart + tlDur;
           }
 
-          var key = mPath + "|" + tlStart.toFixed(3) + "|" + tlEnd.toFixed(3);
+          var spanKey = tlStart.toFixed(3) + "|" + tlEnd.toFixed(3);
           var itemName = String(item.name || "Clip");
-          if (!dedupMap[key]) {
-            dedupMap[key] = {
-              clipName: itemName,
-              mediaType: String(item.mediaType || ""),
-              mediaPath: mPath,
-              sourceInSeconds: sIn,
-              sourceOutSeconds: sOut > sIn ? sOut : (sIn + dur),
-              extractStartSeconds: sIn,
-              extractDurationSeconds: dur,
-              durationSeconds: dur,
-              timelineStartSeconds: tlStart,
-              timelineEndSeconds: tlEnd
-            };
-            rawSelected.push(dedupMap[key]);
+          var itemMediaType = String(item.mediaType || "");
+          var isAudioItem = /audio/i.test(itemMediaType) || /\.(wav|mp3|aac|m4a|aif|aiff|flac|ogg)$/i.test(mPath);
+          var candidate = {
+            clipName: itemName,
+            mediaType: itemMediaType,
+            isAudio: isAudioItem,
+            mediaPath: mPath,
+            sourceInSeconds: sIn,
+            sourceOutSeconds: sOut > sIn ? sOut : (sIn + dur),
+            extractStartSeconds: sIn,
+            extractDurationSeconds: dur,
+            durationSeconds: Math.max(0.1, voxFiniteNumber(tlDur, 0.1)),
+            speedRatio: speedRatio,
+            timelineStartSeconds: tlStart,
+            timelineEndSeconds: tlEnd
+          };
+
+          var existingIdx = spanMap[spanKey];
+          if (typeof existingIdx !== "number") {
+            spanMap[spanKey] = rawSelected.length;
+            rawSelected.push(candidate);
+          } else if (!rawSelected[existingIdx].isAudio && isAudioItem) {
+            rawSelected[existingIdx] = candidate;
           }
         }
 
@@ -496,6 +525,7 @@ $._VOX = (function () {
             projectName: projectName,
             sequenceName: sequenceName,
             fps: fps,
+            displayFps: voxFormatDisplayFps(fps),
             frameWidth: dims.width,
             frameHeight: dims.height,
             aspectCategory: voxGetAspectCategory(dims.width, dims.height),
@@ -519,6 +549,8 @@ $._VOX = (function () {
           projectName: projectName,
           sequenceName: sequenceName,
           fps: fps,
+          displayFps: voxFormatDisplayFps(fps),
+          timebaseTicks: voxGetSequenceTimebase(seq),
           frameWidth: dims.width,
           frameHeight: dims.height,
           aspectCategory: voxGetAspectCategory(dims.width, dims.height),
@@ -614,18 +646,27 @@ $._VOX = (function () {
             if (isFinite(cStart) && isFinite(cEnd) && cEnd > seqIn && cStart < seqOut) {
               var overlapStart = Math.max(seqIn, cStart);
               var overlapEnd = Math.min(seqOut, cEnd);
-              var overlapDur = overlapEnd - overlapStart;
-              if (!isFinite(overlapDur) || overlapDur < 0.05) {
+              var tlOverlapDur = overlapEnd - overlapStart;
+              if (!isFinite(tlOverlapDur) || tlOverlapDur < 0.05) {
                 continue;
               }
-              var extractStart = Math.max(0, cIn + (overlapStart - cStart));
+              var cEndSrc = clip.outPoint ? voxFiniteNumber(voxTicksOrTimeToSeconds(clip.outPoint), 0) : 0;
+              var cFullTlDur = (isFinite(cEnd - cStart) && (cEnd - cStart) > 0.05) ? (cEnd - cStart) : tlOverlapDur;
+              var cFullSrcDur = (cEndSrc > cIn) ? (cEndSrc - cIn) : cFullTlDur;
+              var segSpeed = (cFullTlDur > 0.05 && cFullSrcDur > 0.05) ? (cFullSrcDur / cFullTlDur) : 1.0;
+              if (!isFinite(segSpeed) || segSpeed <= 0.05 || segSpeed > 20) {
+                segSpeed = 1.0;
+              }
+              var extractStart = Math.max(0, cIn + (overlapStart - cStart) * segSpeed);
+              var extractDur = tlOverlapDur * segSpeed;
               audioSegments.push({
                 trackIndex: t,
                 clipName: String(clip.name || "Audio Clip"),
                 mediaPath: clipPath,
                 sourceInSeconds: cIn,
+                speedRatio: segSpeed,
                 extractStartSeconds: voxFiniteNumber(extractStart, 0),
-                extractDurationSeconds: voxFiniteNumber(overlapDur, 0.1),
+                extractDurationSeconds: voxFiniteNumber(extractDur, 0.1),
                 timelineStartSeconds: voxFiniteNumber(overlapStart, 0),
                 timelineEndSeconds: voxFiniteNumber(overlapEnd, overlapStart + 0.1)
               });
@@ -646,6 +687,7 @@ $._VOX = (function () {
           projectName: projectName,
           sequenceName: sequenceName,
           fps: fps,
+          displayFps: voxFormatDisplayFps(fps),
           frameWidth: dims.width,
           frameHeight: dims.height,
           aspectCategory: voxGetAspectCategory(dims.width, dims.height),
@@ -659,6 +701,8 @@ $._VOX = (function () {
         projectName: projectName,
         sequenceName: sequenceName,
         fps: fps,
+        displayFps: voxFormatDisplayFps(fps),
+        timebaseTicks: voxGetSequenceTimebase(seq),
         frameWidth: dims.width,
         frameHeight: dims.height,
         aspectCategory: voxGetAspectCategory(dims.width, dims.height),
@@ -1206,18 +1250,35 @@ $._VOX = (function () {
       }
 
       var targetTrack = (Number(spec.trackLayer) > 0 && tracks.upperTrack) ? tracks.upperTrack : tracks.baseTrack;
-      var startSec = Math.max(0, voxFiniteNumber(spec.startSeconds, 0));
-      var endSec = Math.max(startSec + 0.08, voxFiniteNumber(spec.endSeconds, startSec + 0.8));
+      var seqTb = voxGetSequenceTimebase(seq);
+      var rawStart = Math.max(0, voxFiniteNumber(spec.startSeconds, 0));
+      var rawEnd = Math.max(rawStart + (seqTb / VOX_TICKS_PER_SEC), voxFiniteNumber(spec.endSeconds, rawStart + 0.8));
+      var startFrameTicks = Math.round((rawStart * VOX_TICKS_PER_SEC) / seqTb) * seqTb;
+      var endFrameTicks = Math.round((rawEnd * VOX_TICKS_PER_SEC) / seqTb) * seqTb;
+      if (endFrameTicks <= startFrameTicks) {
+        endFrameTicks = startFrameTicks + seqTb;
+      }
+      var startSec = startFrameTicks / VOX_TICKS_PER_SEC;
+      var endSec = endFrameTicks / VOX_TICKS_PER_SEC;
 
       targetTrack.overwriteClip(projItem, startSec);
 
       var placedItem = voxFindPlacedTrackItem(targetTrack, projItem, startSec);
       if (placedItem) {
+        var exactStartTime = new Time();
+        try { exactStartTime.ticks = String(Math.round(startFrameTicks)); } catch (eTs) { exactStartTime.seconds = startSec; }
         var endTime = new Time();
-        endTime.seconds = endSec;
+        try { endTime.ticks = String(Math.round(endFrameTicks)); } catch (eTe) { endTime.seconds = endSec; }
         try {
           placedItem.end = endTime;
-        } catch (eEnd) {}
+          placedItem.start = exactStartTime;
+        } catch (eEnd) {
+          try {
+            var fallbackEnd = new Time();
+            fallbackEnd.seconds = endSec;
+            placedItem.end = fallbackEnd;
+          } catch (eEnd2) {}
+        }
         try {
           placedItem.name = spec.id ? String(spec.id) : ("VOXCAP_" + (k + 1));
         } catch (eName) {}
