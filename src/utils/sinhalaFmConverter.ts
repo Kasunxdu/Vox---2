@@ -505,20 +505,88 @@ export function unicodeToFm(input: string): string {
   return text.replace(/[\u200C\u200D]/g, "");
 }
 
+const FM_POSTSCRIPT_MAP: Record<string, string> = {
+  "fm basuru": "FMBasuru",
+  "fmbasuru": "FMBasuru",
+  "fm abhaya": "FMAbhaya",
+  "fmabhaya": "FMAbhaya",
+  "fm malithi": "FMMalithi",
+  "fmmalithi": "FMMalithi",
+  "fm bindumathi": "FMBindumathi",
+  "fmbindumathi": "FMBindumathi",
+  "fm gemunu": "FMGemunu",
+  "fmgemunu": "FMGemunu",
+  "fm derana": "FMDerana",
+  "fmderana": "FMDerana",
+  "fm samantha": "FMSamantha",
+  "fmsamantha": "FMSamantha",
+  "fm rajantha": "FMRajantha",
+  "fmrajantha": "FMRajantha",
+  "fm sandhya": "FMSandhya",
+  "fmsandhya": "FMSandhya",
+  "fm ganga": "FMGanga",
+  "fmganga": "FMGanga",
+  "fm arjunn": "FMArjunn",
+  "fmarjunn": "FMArjunn",
+  "fm emanee": "FMEmanee",
+  "fmemanee": "FMEmanee",
+};
+
+const FM_DISPLAY_ALIASES: Record<string, string> = {
+  FMBasuru: "FM Basuru",
+  FMAbhaya: "FM Abhaya",
+  FMMalithi: "FM Malithi",
+  FMBindumathi: "FM Bindumathi",
+  FMGemunu: "FM Gemunu",
+  FMDerana: "FM Derana",
+  FMSamantha: "FM Samantha",
+  FMRajantha: "FM Rajantha",
+  FMSandhya: "FM Sandhya",
+  FMGanga: "FM Ganga",
+  FMArjunn: "FM Arjunn",
+  FMEmanee: "FM Emanee",
+};
+
+export function toPostScriptName(fontName?: string | null): string {
+  if (!fontName) return "";
+  const trimmed = fontName.trim();
+  if (!trimmed) return "";
+  const key = trimmed.toLowerCase().replace(/\s+/g, " ");
+  return (
+    FM_POSTSCRIPT_MAP[key] ||
+    FM_POSTSCRIPT_MAP[key.replace(/[\s\-_]+/g, "")] ||
+    trimmed
+  );
+}
+
+export function getFmDisplayAlias(fontName?: string | null): string {
+  const ps = toPostScriptName(fontName);
+  return FM_DISPLAY_ALIASES[ps] || fontName || "FMBasuru";
+}
+
 export function isFmLegacyFont(fontName?: string | null): boolean {
   if (!fontName) return false;
   const f = fontName.trim();
-  if (!f || /\bLibre\b/i.test(f)) return false;
+  if (!f || /\bLibre\b/i.test(f) || /Unicode/i.test(f)) return false;
   if (/^(FM[\s\-_]?|FMA|FMB|FMC|FMD|FMG|FMK|FMM|FMR|FMS|DL[\s\-_])/i.test(f)) {
     return true;
   }
-  if (
-    /\b(Basuru|Abhaya|Bindumathi|Malithi|Derana|Samantha|Rajantha|Sandhya|Ganga|Arjunn|Emanee)\b/i.test(f) &&
-    !/Unicode/i.test(f)
-  ) {
-    return true;
+  return /\b(Basuru|Abhaya|Bindumathi|Malithi|Derana|Samantha|Rajantha|Sandhya|Ganga|Arjunn|Emanee)\b/i.test(f);
+}
+
+export function normalizePrimaryFontForLang(
+  fontName: string | undefined | null,
+  lang: CaptionLanguage
+): string {
+  const f = String(fontName || "").trim();
+  if (lang === "si") {
+    if (!f || /^(Nirmala\s*UI|Iskoola\s*Pota)$/i.test(f)) {
+      return "FMBasuru";
+    }
+    return isFmLegacyFont(f) ? toPostScriptName(f) : f;
   }
-  return false;
+  if (lang === "ta") return f || "Noto Sans Tamil";
+  return f || "Segoe UI";
 }
 
 export function containsSinhala(str: string): boolean {
@@ -527,37 +595,72 @@ export function containsSinhala(str: string): boolean {
 
 export function splitMixedScriptRuns(
   text: string,
-  primaryLanguage: CaptionLanguage
+  primaryLanguage: CaptionLanguage,
+  autoCodeSwitch = true
 ): ScriptRun[] {
   const src = String(text || "");
   if (!src) return [];
   if (primaryLanguage === "en") {
     return [{ text: src, script: "english", isEnglish: true }];
   }
-  const parts = src.match(
-    /([\u0D80-\u0DFF\u0B80-\u0BFF\u200C\u200D]+|[^\u0D80-\u0DFF\u0B80-\u0BFF\u200C\u200D]+)/g
-  ) || [src];
+  if (!autoCodeSwitch) {
+    return [{ text: src, script: primaryLanguage, isEnglish: false }];
+  }
 
-  return parts.map((chunk) => {
-    const isNative = /[\u0D80-\u0DFF\u0B80-\u0BFF]/.test(chunk);
-    return {
-      text: chunk,
-      script: isNative ? primaryLanguage : "english",
-      isEnglish: !isNative,
-    };
-  });
+  const tokenRegex = /([A-Za-z0-9][A-Za-z0-9._:/+\-&']*|\s+|[^\sA-Za-z0-9]+)/g;
+  const rawTokens = src.match(tokenRegex) || [src];
+  const runs: ScriptRun[] = [];
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i];
+    const hasLatin = /[A-Za-z]/.test(tok);
+    const isPureDigits = /^[0-9]+([.,:/-][0-9]+)*$/.test(tok);
+    const isSpace = /^\s+$/.test(tok);
+
+    let isEnglish = false;
+    if (hasLatin) {
+      isEnglish = true;
+    } else if (isPureDigits) {
+      const prevIsEng = runs.length > 0 && runs[runs.length - 1].isEnglish;
+      const nextTok = i + 1 < rawTokens.length ? rawTokens[i + 1] : "";
+      isEnglish = prevIsEng || /[A-Za-z]/.test(nextTok);
+    } else if (isSpace) {
+      const prevEng = runs.length > 0 && runs[runs.length - 1].isEnglish;
+      let nextNonSpace = "";
+      for (let j = i + 1; j < rawTokens.length; j++) {
+        if (!/^\s+$/.test(rawTokens[j])) {
+          nextNonSpace = rawTokens[j];
+          break;
+        }
+      }
+      isEnglish = prevEng && /[A-Za-z0-9]/.test(nextNonSpace);
+    }
+
+    if (runs.length > 0 && runs[runs.length - 1].isEnglish === isEnglish) {
+      runs[runs.length - 1].text += tok;
+    } else {
+      runs.push({
+        text: tok,
+        script: isEnglish ? "english" : primaryLanguage,
+        isEnglish,
+      });
+    }
+  }
+
+  return runs;
 }
 
 export function convertTextForFont(
   text: string,
   fontFamily: string,
   primaryLanguage: CaptionLanguage,
-  forceFm = false
+  forceFm = false,
+  autoCodeSwitch = true
 ): string {
   const src = String(text || "");
   if (!src) return "";
   if (!forceFm && !isFmLegacyFont(fontFamily)) return src;
-  return splitMixedScriptRuns(src, primaryLanguage)
+  return splitMixedScriptRuns(src, primaryLanguage, autoCodeSwitch)
     .map((r) => (!r.isEnglish && containsSinhala(r.text) ? unicodeToFm(r.text) : r.text))
     .join("");
 }

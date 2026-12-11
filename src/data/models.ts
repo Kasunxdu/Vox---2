@@ -7,20 +7,20 @@ export interface GeminiModelOption {
  * Central Gemini model catalog for VoXසිංහල.
  * Add new models here once — both the UI selector and server routes use this list.
  */
-export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-transcribe";
 
 export const GEMINI_MODEL_OPTIONS: GeminiModelOption[] = [
   {
+    id: "gemini-3.5-transcribe",
+    label: "gemini-3.5-transcribe (Speech Transcription)",
+  },
+  {
     id: "gemini-3.5-flash-lite",
-    label: "gemini-3.5-flash-lite (Fast Recommended)",
+    label: "gemini-3.5-flash-lite (Fast Timestamps)",
   },
   {
     id: "gemini-4-hydrogen",
     label: "gemini-4-hydrogen (Gemini 4 Flash)",
-  },
-  {
-    id: "gemini-3.5-transcribe",
-    label: "gemini-3.5-transcribe (Speech Model)",
   },
 ];
 

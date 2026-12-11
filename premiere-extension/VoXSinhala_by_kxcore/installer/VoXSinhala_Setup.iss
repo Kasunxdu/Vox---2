@@ -116,7 +116,7 @@ begin
   if Pos('models/', Lowercase(S)) = 1 then
     Delete(S, 1, 7);
   if S = '' then
-    S := 'gemini-3.5-flash-lite';
+    S := 'gemini-3.5-transcribe';
   Result := S;
 end;
 
@@ -327,9 +327,9 @@ begin
   ModelCombo.Top := 116;
   ModelCombo.Width := ApiConfigPage.SurfaceWidth;
   ModelCombo.Style := csDropDown;
+  ModelCombo.Items.Add('gemini-3.5-transcribe');
   ModelCombo.Items.Add('gemini-3.5-flash-lite');
   ModelCombo.Items.Add('gemini-4-hydrogen');
-  ModelCombo.Items.Add('gemini-3.5-transcribe');
   ModelCombo.Items.Add('gemini-4-neon');
   ModelCombo.ItemIndex := 0;
 
@@ -345,11 +345,12 @@ begin
   FontCombo.Top := 164;
   FontCombo.Width := ApiConfigPage.SurfaceWidth;
   FontCombo.Style := csDropDownList;
-  FontCombo.Items.Add('FM Basuru');
-  FontCombo.Items.Add('FM Abhaya');
-  FontCombo.Items.Add('FM Malithi');
-  FontCombo.Items.Add('FM Bindumathi');
-  FontCombo.Items.Add('Nirmala UI');
+  FontCombo.Items.Add('FMBasuru');
+  FontCombo.Items.Add('FMAbhaya');
+  FontCombo.Items.Add('FMMalithi');
+  FontCombo.Items.Add('FMBindumathi');
+  FontCombo.Items.Add('FMGemunu');
+  FontCombo.Items.Add('FMDerana');
   FontCombo.Items.Add('Noto Sans Sinhala');
   FontCombo.Items.Add('Noto Sans Tamil');
   FontCombo.Items.Add('Iskoola Pota');

@@ -8,7 +8,7 @@ import {
   DEFAULT_GEMINI_MODEL,
   normalizeGeminiModelId,
 } from "./src/data/models.ts";
-import { chunkCaptionSegmentsByWords } from "./src/utils/captions.ts";
+import { paceCaptionSegments } from "./src/utils/captions.ts";
 
 dotenv.config();
 
@@ -34,22 +34,6 @@ function getGeminiClient(): GoogleGenAI | null {
 }
 
 type CaptionLang = "si" | "en" | "ta";
-
-function cleanCaptionFillerWords(text: string, language: CaptionLang = "si"): string {
-  if (!text) return "";
-  let out = text;
-  if (language === "en") {
-    out = out.replace(/(^|\s)(um+|uh+|uhh+|erm+|er+|ah+|hmm+)(\.{2,}|…|,|\s|$)/gi, " ");
-  } else if (language === "ta") {
-    out = out.replace(/(^|\s)(ஆ+|ம்+|உம்+|அஹ்+|ஏ+)(\.{2,}|…|\s|$)/g, " ");
-  } else {
-    out = out.replace(/(^|\s)(ආ+|ම්+|හ්ම්+|ඒ+|ඌ+|අහ්+)(\.{2,}|…|\s|$)/g, " ");
-  }
-  return out
-    .replace(/\s{2,}/g, " ")
-    .replace(/\s+([,.\?!;:])/g, "$1")
-    .trim();
-}
 
 function collectFilesRecursively(dirPath: string, baseDir: string): Array<{ path: string; content: string; encoding?: "utf8" | "base64" }> {
   if (!fs.existsSync(dirPath)) return [];
@@ -93,15 +77,17 @@ async function startServer() {
     }
 
     const testModel = normalizeGeminiModelId(req.body?.model || DEFAULT_GEMINI_MODEL);
+    const probeModel = testModel === "gemini-3.5-transcribe" ? "gemini-3.5-flash-lite" : testModel;
 
     try {
       const response = await ai.models.generateContent({
-        model: testModel,
+        model: probeModel,
         contents: "Reply with OK only.",
       });
       res.json({
         ok: true,
         model: testModel,
+        probeModel,
         reply: (response.text ?? "OK").trim(),
       });
     } catch (err: unknown) {
@@ -110,7 +96,7 @@ async function startServer() {
     }
   });
 
-  // Server-side Gemini Sinhala audio transcription
+  // Server-side Gemini speech transcription & word-level alignment
   app.post("/api/transcribe", async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
@@ -123,8 +109,12 @@ async function startServer() {
     const {
       audioBase64,
       mimeType,
-      wordsPerGroup = 3,
       cleanFillers = true,
+      autoCodeSwitch = true,
+      aspectCategory = "16:9",
+      maxLines = 2,
+      pacingMode = "adaptive",
+      fps = 25,
       model = DEFAULT_GEMINI_MODEL,
       language = "si",
     } = req.body ?? {};
@@ -135,6 +125,38 @@ async function startServer() {
     const lang: CaptionLang = language === "en" || language === "ta" ? language : "si";
     const selectedModel = normalizeGeminiModelId(model);
 
+    const alignmentSchema = {
+      type: Type.OBJECT,
+      properties: {
+        segments: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              start: { type: Type.NUMBER },
+              end: { type: Type.NUMBER },
+              speaker: { type: Type.STRING },
+              text: { type: Type.STRING },
+              words: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    word: { type: Type.STRING },
+                    start: { type: Type.NUMBER },
+                    end: { type: Type.NUMBER },
+                  },
+                  required: ["word", "start", "end"],
+                },
+              },
+            },
+            required: ["start", "end", "text"],
+          },
+        },
+      },
+      required: ["segments"],
+    };
+
     try {
       const audioPart = {
         inlineData: {
@@ -143,91 +165,97 @@ async function startServer() {
         },
       };
 
+      const codeSwitchRule = autoCodeSwitch
+        ? " CODE-SWITCHING RULE: Keep any spoken English words, brand names, tech terms, or English phrases in standard English Latin script (e.g., Premiere Pro, YouTube, Video, Subscribe, 4K, OK) rather than transliterating them into native script."
+        : "";
+
       const langPrompt =
         lang === "en"
           ? "Transcribe the spoken English speech in this audio accurately into clean, properly punctuated English captions."
           : lang === "ta"
-          ? "Transcribe the spoken Tamil speech in this audio accurately into clean Tamil Unicode script (தமிழ் யூனிகோட் / தமிழ் எழுத்துகள்) with natural punctuation. CODE-SWITCHING RULE: Keep any spoken English words, brand names, tech terms, or English phrases in standard English Latin script (e.g., Premiere Pro, Video, YouTube, OK) rather than transliterating them into Tamil."
-          : "Transcribe the spoken Sinhala speech in this audio accurately into clean Sinhala Unicode script (සිංහල යුනිකෝඩ්) with natural punctuation. CODE-SWITCHING RULE: Keep any spoken English words, brand names, tech terms, or English phrases in standard English Latin script (e.g., Premiere Pro, Video, YouTube, OK) rather than transliterating them into Sinhala.";
+          ? "Transcribe the spoken Tamil speech in this audio accurately into clean Tamil Unicode script (தமிழ் யூனிகோட்) with natural punctuation." + codeSwitchRule
+          : "Transcribe the spoken Sinhala speech in this audio accurately into clean Sinhala Unicode script (සිංහල යුනිකෝඩ්) with natural punctuation." + codeSwitchRule;
 
-      const groupSize = Math.max(1, Math.min(8, Math.round(Number(wordsPerGroup) || 3)));
-      const prompt = [
-        "You are an expert multilingual broadcast captioner and speech-to-text engine.",
-        langPrompt,
-        `STRICT RULE: Break the transcript into short subtitle chunks of AT MOST ${groupSize} words per segment (never combine multiple sentences into one block).`,
-        "Provide accurate start and end timestamps in seconds, natural punctuation, speaker label if clear, and word-level start/end timings in `words`.",
-      ].join(" ");
+      const defaultSpeaker = lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1";
+      let parsedRawSegments: Array<{ start?: number; end?: number; speaker?: string; text?: string; words?: Array<{ word: string; start: number; end: number }> }> = [];
 
       if (selectedModel === "gemini-3.5-transcribe") {
+        // Pass 1: Speech transcription
         const transcribeRes = await ai.models.generateContent({
           model: selectedModel,
           contents: { parts: [audioPart, { text: langPrompt }] },
         });
         const rawText = (transcribeRes.text ?? "").trim();
-        const words = (cleanFillers ? cleanCaptionFillerWords(rawText, lang) : rawText)
-          .split(/\s+/)
-          .filter(Boolean);
-        const totalDur = Math.max(1.2, words.length * 0.45);
-        const rawSegments = words.length > 0
-          ? [{
-              id: "raw-1",
+        if (!rawText) {
+          throw new Error("Gemini speech transcription returned empty text.");
+        }
+
+        // Pass 2: Audio-grounded word-level timestamps
+        try {
+          const alignRes = await ai.models.generateContent({
+            model: "gemini-3.5-flash-lite",
+            contents: {
+              parts: [
+                audioPart,
+                {
+                  text: [
+                    "You are an expert speech-to-timestamp aligner and broadcast captioner.",
+                    langPrompt,
+                    "Group segments along natural spoken phrases and speech pauses (do NOT artificially slice into rigid 3-word groups).",
+                    "Provide exact start and end timestamps in seconds for each phrase AND every spoken word in `words`.",
+                    `Verbatim speech reference: ${rawText}`,
+                  ].join(" "),
+                },
+              ],
+            },
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: alignmentSchema,
+            },
+          });
+          const alignParsed = JSON.parse((alignRes.text ?? '{"segments":[]}').trim());
+          parsedRawSegments = Array.isArray(alignParsed.segments) ? alignParsed.segments : [];
+        } catch {
+          parsedRawSegments = [
+            {
               start: 0,
-              end: totalDur,
-              speaker: lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1",
-              text: words.join(" "),
-            }]
-          : [];
-        const segments = chunkCaptionSegmentsByWords(rawSegments, groupSize, lang, Boolean(cleanFillers));
-        return res.json({ ok: true, model: selectedModel, language: lang, segments, rawSegments });
+              end: Math.max(1.2, rawText.split(/\s+/).length * 0.42),
+              speaker: defaultSpeaker,
+              text: rawText,
+              words: [],
+            },
+          ];
+        }
+      } else {
+        const response = await ai.models.generateContent({
+          model: selectedModel,
+          contents: {
+            parts: [
+              audioPart,
+              {
+                text: [
+                  "You are an expert multilingual broadcast captioner and speech-to-text engine.",
+                  langPrompt,
+                  "Group segments naturally around spoken phrases, punctuation, and pauses (never artificially chop into fixed 3-word blocks).",
+                  "Provide exact start and end timestamps in seconds and accurate word-level timings in `words`.",
+                ].join(" "),
+              },
+            ],
+          },
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: alignmentSchema,
+          },
+        });
+        const parsed = JSON.parse((response.text ?? '{"segments":[]}').trim());
+        parsedRawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
       }
 
-      const response = await ai.models.generateContent({
-        model: selectedModel,
-        contents: { parts: [audioPart, { text: prompt }] },
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              segments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    start: { type: Type.NUMBER },
-                    end: { type: Type.NUMBER },
-                    speaker: { type: Type.STRING },
-                    text: { type: Type.STRING },
-                    words: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          word: { type: Type.STRING },
-                          start: { type: Type.NUMBER },
-                          end: { type: Type.NUMBER },
-                        },
-                        required: ["word", "start", "end"],
-                      },
-                    },
-                  },
-                  required: ["start", "end", "text"],
-                },
-              },
-            },
-            required: ["segments"],
-          },
-        },
-      });
-
-      const parsed = JSON.parse((response.text ?? '{"segments":[]}').trim());
-      const parsedRawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
-      const defaultSpeaker = lang === "en" ? "Speaker 1" : lang === "ta" ? "பேச்சாளர் 1" : "කථික 1";
       const rawSegments = parsedRawSegments
-        .map((seg: { start?: number; end?: number; speaker?: string; text?: string; words?: Array<{ word: string; start: number; end: number }> }, idx: number) => {
+        .map((seg, idx) => {
           const text = (seg.text ?? "").trim();
           const start = Math.max(0, Number(seg.start) || 0);
-          const end = Math.max(start + 0.3, Number(seg.end) || start + 1.5);
+          const end = Math.max(start + 0.2, Number(seg.end) || start + 1.4);
           return {
             id: `raw-${idx + 1}`,
             start,
@@ -237,9 +265,16 @@ async function startServer() {
             words: Array.isArray(seg.words) ? seg.words : [],
           };
         })
-        .filter((s: { text: string }) => s.text.length > 0);
+        .filter((s) => s.text.length > 0);
 
-      const segments = chunkCaptionSegmentsByWords(rawSegments, groupSize, lang, Boolean(cleanFillers));
+      const segments = paceCaptionSegments(rawSegments, {
+        language: lang,
+        cleanFillers: Boolean(cleanFillers),
+        aspectCategory: aspectCategory === "9:16" || aspectCategory === "1:1" ? aspectCategory : "16:9",
+        maxLines: maxLines === 1 ? 1 : 2,
+        pacingMode: pacingMode === "tight" || pacingMode === "wide" ? pacingMode : "adaptive",
+        fps: Number(fps) > 0 ? Number(fps) : 25,
+      });
 
       res.json({ ok: true, model: selectedModel, language: lang, segments, rawSegments });
     } catch (err: unknown) {

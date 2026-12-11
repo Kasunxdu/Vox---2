@@ -6,19 +6,24 @@ import {
   PresetClipOverride,
 } from "../types/caption";
 import { cleanCaptionFillerWords, formatTimecode } from "../utils/captions";
+import { buildSegmentWordTimings } from "../utils/canvasCaptionRenderer";
 import { splitMixedScriptRuns } from "../utils/sinhalaFmConverter";
 
 interface TranscriptEditorProps {
   language: CaptionLanguage;
   segments: CaptionSegment[];
   cleanFillers: boolean;
+  autoCodeSwitch: boolean;
   timingOffset: number;
-  selectedSegmentId: string | null;
+  fps: number;
+  hasGenerated: boolean;
+  selectedSegmentIds: string[];
   clipOverrides: Record<string, PresetClipOverride>;
   timelineAppliedMessage: string | null;
   onToggleCleanFillers: (val: boolean) => void;
-  onSelectSegment: (id: string | null) => void;
+  onSelectSegment: (id: string, multi?: boolean) => void;
   onUpdateSegment: (id: string, patch: Partial<CaptionSegment>) => void;
+  onUpdateSingleWord: (segId: string, wordIdx: number, nextWord: string) => void;
   onDeleteSegment: (id: string) => void;
   onAddSegment: () => void;
   onExportSrt: () => void;
@@ -30,13 +35,17 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
   language,
   segments,
   cleanFillers,
+  autoCodeSwitch,
   timingOffset,
-  selectedSegmentId,
+  fps,
+  hasGenerated,
+  selectedSegmentIds,
   clipOverrides,
   timelineAppliedMessage,
   onToggleCleanFillers,
   onSelectSegment,
   onUpdateSegment,
+  onUpdateSingleWord,
   onDeleteSegment,
   onAddSegment,
   onExportSrt,
@@ -50,6 +59,9 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
       ? "Filler Word Clean-up (ஆ..., ம்...)"
       : "Filler Word Clean-up (ආ..., ම්...)";
 
+  const frameStep = Number((1 / Math.max(1, fps || 25)).toFixed(3));
+  const selectedCount = selectedSegmentIds.length;
+
   return (
     <div className="flex flex-col gap-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.08]">
@@ -58,7 +70,7 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
             type="checkbox"
             checked={cleanFillers}
             onChange={(e) => onToggleCleanFillers(e.target.checked)}
-            className="accent-[#60A5FA] cursor-pointer"
+            className="lg-switch"
           />
           <span>{fillerLabel}</span>
         </label>
@@ -74,10 +86,10 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
       </div>
 
       <p className="text-[10px] text-white/50">
-        Click any clip card below to edit its font, glow, shadow, or text live in place.
+        Click a clip card (or Ctrl/Cmd+Click multiple) to edit words, timing, or style in place.
       </p>
 
-      <div className="flex flex-col gap-2 max-h-[250px] overflow-y-auto pr-0.5">
+      <div className="flex flex-col gap-2 max-h-[290px] overflow-y-auto pr-0.5">
         {segments.length === 0 ? (
           <div className="py-5 text-center text-xs text-white/50">
             No caption segments yet.
@@ -85,17 +97,19 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
         ) : (
           segments.map((seg, idx) => {
             const adjStart = Math.max(0, seg.start + timingOffset);
-            const adjEnd = Math.max(adjStart + 0.2, seg.end + timingOffset);
+            const adjEnd = Math.max(adjStart + 0.16, seg.end + timingOffset);
             const previewText = cleanFillers
               ? cleanCaptionFillerWords(seg.text, language)
               : seg.text;
-            const isSelected = selectedSegmentId === seg.id;
+            const isSelected = selectedSegmentIds.includes(seg.id);
             const hasOverride = Boolean(clipOverrides[seg.id]);
             const hasDualScript =
               language !== "en" &&
-              splitMixedScriptRuns(previewText, language).some(
+              autoCodeSwitch &&
+              splitMixedScriptRuns(previewText, language, true).some(
                 (r) => r.isEnglish && /[A-Za-z]/.test(r.text)
               );
+            const wordChips = buildSegmentWordTimings(seg, false, language);
 
             return (
               <div
@@ -108,10 +122,12 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
                     target.tagName === "BUTTON" ||
                     target.closest("button")
                   ) {
-                    if (!isSelected) onSelectSegment(seg.id);
+                    if (!isSelected) {
+                      onSelectSegment(seg.id, e.ctrlKey || e.metaKey);
+                    }
                     return;
                   }
-                  onSelectSegment(isSelected ? null : seg.id);
+                  onSelectSegment(seg.id, e.ctrlKey || e.metaKey);
                 }}
                 className={`p-2.5 rounded-xl border flex flex-col gap-1.5 cursor-pointer transition-all ${
                   isSelected
@@ -123,6 +139,15 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono-tabular text-[11px] font-medium text-[#93C5FD]">
                       #{idx + 1} · {formatTimecode(adjStart)} → {formatTimecode(adjEnd)}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9.5px] border ${
+                        seg.trackLayer === 1
+                          ? "bg-amber-500/15 border-amber-400/35 text-amber-200"
+                          : "bg-white/[0.05] border-white/[0.10] text-white/60"
+                      }`}
+                    >
+                      {seg.trackLayer === 1 ? "V+2 Upper" : "V+1"}
                     </span>
                     {hasDualScript && (
                       <span className="px-1.5 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 text-[9.5px] text-violet-200">
@@ -141,7 +166,7 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
                       In
                       <input
                         type="number"
-                        step="0.05"
+                        step={frameStep}
                         value={Number(seg.start.toFixed(2))}
                         onChange={(e) => {
                           const nextStart = Math.max(0, Number(e.target.value) || 0);
@@ -149,7 +174,7 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
                             start: nextStart,
                             end: Math.max(
                               seg.end,
-                              Number((nextStart + 0.2).toFixed(2))
+                              Number((nextStart + 0.16).toFixed(2))
                             ),
                           });
                         }}
@@ -160,12 +185,12 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
                       Out
                       <input
                         type="number"
-                        step="0.05"
+                        step={frameStep}
                         value={Number(seg.end.toFixed(2))}
                         onChange={(e) =>
                           onUpdateSegment(seg.id, {
                             end: Math.max(
-                              seg.start + 0.2,
+                              seg.start + 0.16,
                               Number(e.target.value) || 0.5
                             ),
                           })
@@ -191,13 +216,42 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
                   rows={2}
                   value={seg.text}
                   onFocus={() => {
-                    if (!isSelected) onSelectSegment(seg.id);
+                    if (!isSelected) onSelectSegment(seg.id, false);
                   }}
                   onChange={(e) =>
                     onUpdateSegment(seg.id, { text: e.target.value })
                   }
                   className="w-full bg-black/30 border border-white/[0.10] focus:border-white/30 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-sinhala text-white resize-none"
                 />
+
+                {/* Inline Word Chips */}
+                {wordChips.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {wordChips.map((wObj, wi) => (
+                      <div
+                        key={`${seg.id}-w-${wi}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-white/[0.04] border border-white/[0.09] focus-within:border-[#60A5FA]/60"
+                      >
+                        <input
+                          type="text"
+                          value={wObj.word}
+                          size={Math.max(3, Math.min(18, wObj.word.length + 1))}
+                          onFocus={() => {
+                            if (!isSelected) onSelectSegment(seg.id, false);
+                          }}
+                          onChange={(e) =>
+                            onUpdateSingleWord(seg.id, wi, e.target.value)
+                          }
+                          className="bg-transparent text-[10.5px] font-sinhala text-white/90 focus:outline-none min-w-[24px]"
+                          aria-label={`Edit word ${wi + 1} in clip ${idx + 1}`}
+                        />
+                        <span className="font-mono-tabular text-[9px] text-white/40 select-none">
+                          {wObj.start.toFixed(2)}s
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {cleanFillers && previewText !== seg.text && (
                   <p className="text-[10.5px] text-white/55 font-sinhala">
@@ -238,9 +292,11 @@ export const TranscriptEditor: React.FC<TranscriptEditorProps> = ({
           disabled={segments.length === 0}
           className="liquid-glass-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-[11.5px] font-semibold text-white disabled:opacity-40 whitespace-nowrap"
         >
-          {selectedSegmentId && <Layers className="w-3.5 h-3.5" />}
-          {selectedSegmentId
-            ? "Update Selected Clip In Place"
+          {selectedCount > 0 && <Layers className="w-3.5 h-3.5" />}
+          {selectedCount > 0
+            ? `Update Selected Clip${selectedCount > 1 ? "s" : ""} In Place`
+            : hasGenerated
+            ? "Select Clip(s) to Update"
             : "Update Timeline Captions"}
         </button>
       </div>

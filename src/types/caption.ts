@@ -1,4 +1,8 @@
-export type AudioSourceMode = "selected_clips" | "selected_sequence" | "in_out_range";
+export type AudioSourceMode =
+  | "selected_clips"
+  | "selected_sequence"
+  | "in_out_range"
+  | "local_file";
 
 export type CaptionLanguage = "si" | "en" | "ta";
 
@@ -12,10 +16,13 @@ export type AspectRatioMode = "auto" | "16:9" | "9:16" | "1:1";
 
 export type DetectedSequenceAspect = "16:9" | "9:16" | "1:1";
 
+export type PacingMode = "adaptive" | "tight" | "wide";
+
 export interface SequenceGeometry {
   width: number;
   height: number;
   aspect: DetectedSequenceAspect;
+  fps?: number;
 }
 
 export interface WordTiming {
@@ -31,6 +38,7 @@ export interface CaptionSegment {
   speaker?: string;
   text: string;
   words?: WordTiming[];
+  trackLayer?: 0 | 1;
 }
 
 export interface CaptionStyleSettings {
@@ -57,6 +65,7 @@ export interface CaptionStyleSettings {
   animationStyle: AnimationStyle;
   animationSpeed: number;
   timingOffset: number;
+  syncOffsetMs?: number;
   position: ScreenPosition;
   alignment: TextAlignment;
   maxLines: 1 | 2;

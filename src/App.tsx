@@ -7,6 +7,7 @@ import {
   CaptionStyleSettings,
   CustomUserPreset,
   DetectedSequenceAspect,
+  PacingMode,
   PresetClipOverride,
   SequenceGeometry,
 } from "./types/caption";
@@ -15,7 +16,12 @@ import {
   SAMPLE_SEGMENTS_BY_LANG,
   SINHALA_FONT_OPTIONS,
 } from "./data/presets";
-import { buildSrtString, chunkCaptionSegmentsByWords } from "./utils/captions";
+import {
+  assignMultiTrackLayers,
+  buildSrtString,
+  extractLightweightMonoAudioBase64,
+  paceCaptionSegments,
+} from "./utils/captions";
 import {
   DEFAULT_GEMINI_MODEL,
   GEMINI_MODEL_OPTIONS,
@@ -34,6 +40,7 @@ const SOURCE_LABELS: Record<AudioSourceMode, string> = {
   selected_clips: "Selected Clips",
   selected_sequence: "Selected Sequence",
   in_out_range: "In-Out Range",
+  local_file: "Local File",
 };
 
 const LANG_LABELS: Record<CaptionLanguage, string> = {
@@ -43,7 +50,7 @@ const LANG_LABELS: Record<CaptionLanguage, string> = {
 };
 
 const DEFAULT_FONT_BY_LANG: Record<CaptionLanguage, string> = {
-  si: "FM Basuru",
+  si: "FMBasuru",
   ta: "Noto Sans Tamil",
   en: "Segoe UI",
 };
@@ -80,7 +87,15 @@ function getPreviewTargetInfo(mode: AudioSourceMode): PremiereTargetInfo {
       hostConnected: false,
       status: "ok",
       label: "Premiere Panel Preview · Selected Sequence",
-      detail: "Targets full active sequence unmuted audio tracks (00:00.0 → end)",
+      detail: "Targets active sequence unmuted audio tracks (00:00 → end)",
+    };
+  }
+  if (mode === "local_file") {
+    return {
+      hostConnected: false,
+      status: "ok",
+      label: "Web Studio · Local Audio / Video",
+      detail: "Extracts 16kHz mono WAV and calls Gemini transcription directly",
     };
   }
   return {
@@ -94,12 +109,14 @@ function getPreviewTargetInfo(mode: AudioSourceMode): PremiereTargetInfo {
 export default function App() {
   const [language, setLanguage] = useState<CaptionLanguage>("si");
   const [sourceMode, setSourceMode] = useState<AudioSourceMode>("selected_clips");
+  const [localMediaFile, setLocalMediaFile] = useState<File | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string>("karaoke-glow");
   const [fontByLang, setFontByLang] =
     useState<Record<CaptionLanguage, string>>(DEFAULT_FONT_BY_LANG);
   const [settings, setSettings] = useState<CaptionStyleSettings>({
     ...CAPTION_STYLE_PRESETS[0].settings,
     timingOffset: 0,
+    syncOffsetMs: 0,
   });
 
   const [availableFonts, setAvailableFonts] = useState<string[]>(SINHALA_FONT_OPTIONS);
@@ -111,21 +128,26 @@ export default function App() {
     width: 1920,
     height: 1080,
     aspect: "16:9",
+    fps: 25,
   });
 
-  const [rawSegments, setRawSegments] = useState<CaptionSegment[]>(
-    SAMPLE_SEGMENTS_BY_LANG.si
-  );
   const [cleanFillers, setCleanFillers] = useState<boolean>(true);
+  const [autoCodeSwitch, setAutoCodeSwitch] = useState<boolean>(true);
+  const [pacingMode, setPacingMode] = useState<PacingMode>("adaptive");
+  const [previewEnabled, setPreviewEnabled] = useState<boolean>(true);
+  const [hasGenerated, setHasGenerated] = useState<boolean>(false);
+
   const [segments, setSegments] = useState<CaptionSegment[]>(() =>
-    chunkCaptionSegmentsByWords(
-      SAMPLE_SEGMENTS_BY_LANG.si,
-      CAPTION_STYLE_PRESETS[0].settings.wordsPerGroup,
-      "si",
-      true
-    )
+    paceCaptionSegments(SAMPLE_SEGMENTS_BY_LANG.si, {
+      language: "si",
+      cleanFillers: true,
+      aspectCategory: "16:9",
+      maxLines: CAPTION_STYLE_PRESETS[0].settings.maxLines,
+      pacingMode: "adaptive",
+      fps: 25,
+    })
   );
-  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const [selectedSegmentIds, setSelectedSegmentIds] = useState<string[]>([]);
   const [clipOverrides, setClipOverrides] = useState<
     Record<string, PresetClipOverride>
   >({});
@@ -167,23 +189,27 @@ export default function App() {
   const [transcribing, setTranscribing] = useState<boolean>(false);
   const [progress, setProgress] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>(
-    "Ready — FM Legacy default (FM Basuru) + Dual-Font English detection active."
+    "Ready — FM Legacy primary (FMBasuru) + Dual-Font English detection active."
   );
   const [statusIsError, setStatusIsError] = useState<boolean>(false);
   const [timelineAppliedMessage, setTimelineAppliedMessage] = useState<
     string | null
   >(null);
 
+  const transcribeAbortRef = useRef<AbortController | null>(null);
   const transcribeTimerRef = useRef<number | null>(null);
   const segmentsRef = useRef<CaptionSegment[]>(segments);
   useEffect(() => {
     segmentsRef.current = segments;
   }, [segments]);
 
+  const effectiveAspect: DetectedSequenceAspect =
+    aspectMode === "auto" ? detectedSequence.aspect : aspectMode;
+
   const inspectPremiereTarget = useCallback(
     (mode: AudioSourceMode, announce = false) => {
       const cep = getCepBridge();
-      if (!cep) {
+      if (!cep || mode === "local_file") {
         const preview = getPreviewTargetInfo(mode);
         setPremiereTarget(preview);
         if (announce) {
@@ -212,13 +238,14 @@ export default function App() {
           if (ctx.frameWidth && ctx.frameHeight) {
             const w = Number(ctx.frameWidth) || 1920;
             const h = Number(ctx.frameHeight) || 1080;
+            const fps = Number(ctx.fps) > 0 ? Number(ctx.fps) : 25;
             const aspect: DetectedSequenceAspect =
               ctx.aspectCategory === "9:16" ||
               ctx.aspectCategory === "1:1" ||
               ctx.aspectCategory === "16:9"
                 ? ctx.aspectCategory
                 : inferAspectFromDimensions(w, h);
-            setDetectedSequence({ width: w, height: h, aspect });
+            setDetectedSequence({ width: w, height: h, aspect, fps });
           }
 
           if (!ctx.ok) {
@@ -242,15 +269,25 @@ export default function App() {
             const count = ctx.selectedCount || 1;
             detailText =
               count > 1
-                ? `${count} clips selected · ${ctx.clipName} (${Number(ctx.durationSeconds).toFixed(1)}s)`
-                : `Selected Clip: ${ctx.clipName} (${Number(ctx.durationSeconds).toFixed(1)}s)`;
+                ? `${count} clips selected · ${ctx.clipName} (${Number(
+                    ctx.durationSeconds
+                  ).toFixed(1)}s)`
+                : `Selected Clip: ${ctx.clipName} (${Number(
+                    ctx.durationSeconds
+                  ).toFixed(1)}s)`;
           } else if (ctx.mode === "selected_sequence") {
             const segCount = Array.isArray(ctx.audioSegments)
               ? ctx.audioSegments.length
               : 0;
-            detailText = `Active Sequence · ${Number(ctx.durationSeconds).toFixed(1)}s · ${segCount} audio clip(s)`;
+            detailText = `Active Sequence · ${Number(
+              ctx.durationSeconds
+            ).toFixed(1)}s · ${segCount} audio clip(s)`;
           } else {
-            detailText = `In-Out Range: ${Number(ctx.rangeInSeconds).toFixed(1)}s → ${Number(ctx.rangeOutSeconds).toFixed(1)}s (${Number(ctx.durationSeconds).toFixed(1)}s)`;
+            detailText = `In-Out Range: ${Number(ctx.rangeInSeconds).toFixed(
+              1
+            )}s → ${Number(ctx.rangeOutSeconds).toFixed(1)}s (${Number(
+              ctx.durationSeconds
+            ).toFixed(1)}s)`;
           }
 
           setPremiereTarget({
@@ -264,11 +301,7 @@ export default function App() {
             setStatusMessage(`Target synced: ${detailText}`);
           }
         } catch (err) {
-          console.error(
-            "[VoXSinhala Bridge] Failed to parse voxGetSequenceContext response. Raw:",
-            raw,
-            err
-          );
+          console.error("[VoXSinhala Bridge] Context parse error:", raw, err);
           const errMsg = `Could not parse ExtendScript response. Raw: ${rawPreview}`;
           setPremiereTarget({
             hostConnected: true,
@@ -286,7 +319,7 @@ export default function App() {
     []
   );
 
-  // Sync CEP timeline caption selection into selectedSegmentId when inside Premiere
+  // Sync CEP timeline caption selection into selectedSegmentIds when inside Premiere
   const syncSelectedPremiereCaptionClip = useCallback(() => {
     const cep = getCepBridge();
     if (!cep) return;
@@ -304,6 +337,7 @@ export default function App() {
         ) {
           const w = Number(res.frameWidth);
           const h = Number(res.frameHeight);
+          const fps = Number(res.fps) > 0 ? Number(res.fps) : 25;
           setDetectedSequence({
             width: w,
             height: h,
@@ -313,14 +347,21 @@ export default function App() {
               res.aspectCategory === "16:9"
                 ? res.aspectCategory
                 : inferAspectFromDimensions(w, h),
+            fps,
           });
-          const first = res.clips[0];
-          const mid = ((Number(first.startSeconds) || 0) + (Number(first.endSeconds) || 0)) / 2;
-          const match = segmentsRef.current.find(
-            (s) => mid >= s.start - 0.15 && mid <= s.end + 0.15
-          );
-          if (match) {
-            setSelectedSegmentId(match.id);
+          const matchedIds: string[] = [];
+          for (const c of res.clips) {
+            const mid =
+              ((Number(c.startSeconds) || 0) + (Number(c.endSeconds) || 0)) / 2;
+            const match = segmentsRef.current.find(
+              (s) => mid >= s.start - 0.15 && mid <= s.end + 0.15
+            );
+            if (match && !matchedIds.includes(match.id)) {
+              matchedIds.push(match.id);
+            }
+          }
+          if (matchedIds.length > 0) {
+            setSelectedSegmentIds(matchedIds);
           }
         }
       } catch {
@@ -364,37 +405,71 @@ export default function App() {
       if (transcribeTimerRef.current !== null) {
         window.clearTimeout(transcribeTimerRef.current);
       }
+      transcribeAbortRef.current?.abort();
     };
+  }, []);
+
+  const handleToggleSelectSegment = useCallback((id: string, multi = false) => {
+    setSelectedSegmentIds((prev) => {
+      if (multi) {
+        return prev.includes(id)
+          ? prev.filter((item) => item !== id)
+          : [...prev, id];
+      }
+      return prev.length === 1 && prev[0] === id ? [] : [id];
+    });
   }, []);
 
   const handleChangeLanguage = useCallback(
     (nextLang: CaptionLanguage) => {
       setLanguage(nextLang);
-      setSelectedSegmentId(null);
-      const nextPrimaryFont = fontByLang[nextLang] || DEFAULT_FONT_BY_LANG[nextLang];
+      const nextPrimaryFont =
+        fontByLang[nextLang] || DEFAULT_FONT_BY_LANG[nextLang];
       setSettings((prev) => ({
         ...prev,
         fontFamily: nextPrimaryFont,
         englishFontFamily: prev.englishFontFamily || "Segoe UI",
       }));
-      const nextRaw = SAMPLE_SEGMENTS_BY_LANG[nextLang];
-      setRawSegments(nextRaw);
-      setSegments(
-        chunkCaptionSegmentsByWords(
-          nextRaw,
-          settings.wordsPerGroup,
-          nextLang,
-          cleanFillers
-        )
-      );
+
+      // If user has NOT generated timeline captions yet, switch the visual sample preview
+      if (!hasGenerated) {
+        setSelectedSegmentIds([]);
+        setSegments(
+          paceCaptionSegments(SAMPLE_SEGMENTS_BY_LANG[nextLang], {
+            language: nextLang,
+            cleanFillers,
+            aspectCategory: effectiveAspect,
+            maxLines: settings.maxLines,
+            pacingMode,
+            fps: detectedSequence.fps || 25,
+          })
+        );
+      }
+
       setStatusIsError(false);
       setStatusMessage(
-        `Caption language set to ${LANG_LABELS[nextLang]} (${nextPrimaryFont}${
-          nextLang !== "en" ? ` + English in ${settings.englishFontFamily}` : ""
-        }).`
+        `Target language set to ${LANG_LABELS[nextLang]} (${nextPrimaryFont}${
+          nextLang !== "en" && autoCodeSwitch
+            ? ` + English in ${settings.englishFontFamily}`
+            : ""
+        }).${
+          hasGenerated
+            ? " Existing timeline clips untouched — click Generate to re-transcribe."
+            : ""
+        }`
       );
     },
-    [cleanFillers, fontByLang, settings.englishFontFamily, settings.wordsPerGroup]
+    [
+      autoCodeSwitch,
+      cleanFillers,
+      detectedSequence.fps,
+      effectiveAspect,
+      fontByLang,
+      hasGenerated,
+      pacingMode,
+      settings.englishFontFamily,
+      settings.maxLines,
+    ]
   );
 
   const handleChangeSourceMode = useCallback(
@@ -432,12 +507,12 @@ export default function App() {
         );
         return;
       } catch {
-        // Permission denied or blocked in iframe; explain cleanly
+        // Blocked inside iframe; prompt Load .TTF/.OTF cleanly
       }
     }
     setStatusIsError(false);
     setStatusMessage(
-      "Use 'Load .TTF/.OTF' or type any installed Windows font name (inside Premiere Pro on Windows, all FM & Windows fonts load automatically)."
+      "Use 'Load .TTF/.OTF' or type any installed font name (inside Premiere Pro on Windows, all FM & Windows fonts load automatically)."
     );
   }, []);
 
@@ -460,22 +535,22 @@ export default function App() {
       setAvailableFonts((prev) =>
         prev.includes(cleanFamily) ? prev : [cleanFamily, ...prev]
       );
-      if (selectedSegmentId) {
-        setClipOverrides((prev) => ({
-          ...prev,
-          [selectedSegmentId]: {
-            ...prev[selectedSegmentId],
-            fontFamily: cleanFamily,
-          },
-        }));
-      } else {
+      if (selectedSegmentIds.length > 0) {
+        setClipOverrides((prev) => {
+          const next = { ...prev };
+          for (const id of selectedSegmentIds) {
+            next[id] = { ...next[id], fontFamily: cleanFamily };
+          }
+          return next;
+        });
+      } else if (!hasGenerated) {
         setFontByLang((prev) => ({ ...prev, [language]: cleanFamily }));
         setSettings((prev) => ({ ...prev, fontFamily: cleanFamily }));
       }
       setStatusIsError(false);
       setStatusMessage(`Loaded local font file: ${cleanFamily}`);
     },
-    [language, selectedSegmentId]
+    [hasGenerated, language, selectedSegmentIds]
   );
 
   const handleAddCustomModel = useCallback(
@@ -523,6 +598,7 @@ export default function App() {
     }
   }, [inspectPremiereTarget, selectedModel, sourceMode]);
 
+  // Strict Selected-Clip-Only Guard on Preset Selection (never regenerates words!)
   const handleSelectPreset = useCallback(
     (presetId: string) => {
       const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === presetId);
@@ -531,20 +607,35 @@ export default function App() {
         (preset.settings.fontByLang && preset.settings.fontByLang[language]) ||
         preset.settings.fontFamily;
 
-      if (selectedSegmentId) {
-        setClipOverrides((prev) => ({
-          ...prev,
-          [selectedSegmentId]: {
-            ...preset.settings,
-            fontFamily: langFont,
-            presetId: preset.id,
-            timingOffset:
-              prev[selectedSegmentId]?.timingOffset ?? settings.timingOffset,
-          },
-        }));
-        const segIdx = segments.findIndex((s) => s.id === selectedSegmentId);
+      if (selectedSegmentIds.length > 0) {
+        setClipOverrides((prev) => {
+          const next = { ...prev };
+          for (const id of selectedSegmentIds) {
+            next[id] = {
+              ...preset.settings,
+              fontFamily: langFont,
+              presetId: preset.id,
+              timingOffset:
+                prev[id]?.timingOffset ?? settings.timingOffset,
+              syncOffsetMs:
+                prev[id]?.syncOffsetMs ?? settings.syncOffsetMs ?? 0,
+            };
+          }
+          return next;
+        });
         setTimelineAppliedMessage(
-          `Updated Clip #${segIdx + 1} in place to "${preset.name}" (${langFont} + ${preset.settings.englishFontFamily}).`
+          `Updated ${selectedSegmentIds.length} selected clip(s) in place to "${preset.name}" (${langFont}) — other clips untouched.`
+        );
+        return;
+      }
+
+      if (hasGenerated) {
+        setStatusIsError(false);
+        setStatusMessage(
+          "Select one or more clips first to edit individually, or click 'Apply All' to style all clips."
+        );
+        setTimelineAppliedMessage(
+          "No clip selected — click a clip below or on timeline to update individually (prevents whole-sequence overwrite)."
         );
         return;
       }
@@ -555,36 +646,46 @@ export default function App() {
         ...preset.settings,
         fontFamily: langFont,
         timingOffset: prev.timingOffset,
+        syncOffsetMs: prev.syncOffsetMs ?? 0,
       }));
-      setSegments(
-        chunkCaptionSegmentsByWords(
-          rawSegments,
-          preset.settings.wordsPerGroup,
-          language,
-          cleanFillers
-        )
-      );
     },
-    [cleanFillers, language, rawSegments, segments, selectedSegmentId, settings.timingOffset]
+    [
+      hasGenerated,
+      language,
+      selectedSegmentIds,
+      settings.syncOffsetMs,
+      settings.timingOffset,
+    ]
   );
 
+  // Strict Selected-Clip-Only Guard on Style Setting Adjustment (never regenerates words!)
   const handleUpdateSetting = useCallback(
     <K extends keyof CaptionStyleSettings>(key: K, val: CaptionStyleSettings[K]) => {
       if (key === "fontFamily" && typeof val === "string" && val.trim()) {
         setAvailableFonts((prev) => (prev.includes(val) ? prev : [val, ...prev]));
       }
 
-      if (selectedSegmentId && key !== "wordsPerGroup") {
-        setClipOverrides((prev) => ({
-          ...prev,
-          [selectedSegmentId]: {
-            ...prev[selectedSegmentId],
-            [key]: val,
-          },
-        }));
-        const segIdx = segments.findIndex((s) => s.id === selectedSegmentId);
+      if (selectedSegmentIds.length > 0) {
+        setClipOverrides((prev) => {
+          const next = { ...prev };
+          for (const id of selectedSegmentIds) {
+            next[id] = { ...next[id], [key]: val };
+          }
+          return next;
+        });
         setTimelineAppliedMessage(
-          `Updated Clip #${segIdx + 1} ${String(key)} directly in place.`
+          `Updated ${String(key)} on ${selectedSegmentIds.length} selected clip(s) in place.`
+        );
+        return;
+      }
+
+      if (hasGenerated) {
+        setStatusIsError(false);
+        setStatusMessage(
+          "Select clip(s) first to adjust styles individually, or use 'Apply All'."
+        );
+        setTimelineAppliedMessage(
+          "Select clip(s) before changing style — prevents overwriting unselected clips."
         );
         return;
       }
@@ -592,25 +693,27 @@ export default function App() {
       if (key === "fontFamily" && typeof val === "string") {
         setFontByLang((prev) => ({ ...prev, [language]: val }));
       }
-
-      if (key === "wordsPerGroup") {
-        const nextCount = Number(val) || 3;
-        setSegments(
-          chunkCaptionSegmentsByWords(rawSegments, nextCount, language, cleanFillers)
-        );
-        setClipOverrides({});
-        setSelectedSegmentId(null);
-      }
       setSettings((prev) => ({ ...prev, [key]: val }));
     },
-    [cleanFillers, language, rawSegments, segments, selectedSegmentId]
+    [hasGenerated, language, selectedSegmentIds]
   );
+
+  // Explicit opt-in to apply active base settings across all generated clips without regenerating words
+  const handleApplyStyleToAllClips = useCallback(() => {
+    setClipOverrides({});
+    setTimelineAppliedMessage(
+      `Applied ${settings.fontFamily} (${settings.fontSize}px) across all ${segments.length} existing clips without regenerating words.`
+    );
+    window.setTimeout(() => setTimelineAppliedMessage(null), 5000);
+  }, [segments.length, settings.fontFamily, settings.fontSize]);
 
   const handleSaveCustomPreset = useCallback(
     (name: string) => {
+      const primaryId =
+        selectedSegmentIds.length > 0 ? selectedSegmentIds[0] : null;
       const effective =
-        selectedSegmentId && clipOverrides[selectedSegmentId]
-          ? { ...settings, ...clipOverrides[selectedSegmentId] }
+        primaryId && clipOverrides[primaryId]
+          ? { ...settings, ...clipOverrides[primaryId] }
           : settings;
       const next: CustomUserPreset = {
         id: `custom-${Date.now()}`,
@@ -625,40 +728,37 @@ export default function App() {
       setStatusIsError(false);
       setStatusMessage(`Saved custom preset "${name}".`);
     },
-    [clipOverrides, customPresets, selectedSegmentId, settings]
+    [clipOverrides, customPresets, selectedSegmentIds, settings]
   );
 
   const handleLoadCustomPreset = useCallback(
     (preset: CustomUserPreset) => {
-      if (selectedSegmentId) {
-        setClipOverrides((prev) => ({
-          ...prev,
-          [selectedSegmentId]: {
-            ...preset.settings,
-            presetId: preset.id,
-          },
-        }));
-        const segIdx = segments.findIndex((s) => s.id === selectedSegmentId);
+      if (selectedSegmentIds.length > 0) {
+        setClipOverrides((prev) => {
+          const next = { ...prev };
+          for (const id of selectedSegmentIds) {
+            next[id] = { ...preset.settings, presetId: preset.id };
+          }
+          return next;
+        });
         setStatusIsError(false);
         setStatusMessage(
-          `Applied custom preset "${preset.name}" to Clip #${segIdx + 1} in place.`
+          `Applied custom preset "${preset.name}" to ${selectedSegmentIds.length} selected clip(s) in place.`
+        );
+        return;
+      }
+      if (hasGenerated) {
+        setStatusMessage(
+          "Select clip(s) first to apply preset individually, or click 'Apply All'."
         );
         return;
       }
       setSelectedPresetId(preset.id);
       setSettings({ ...preset.settings });
-      setSegments(
-        chunkCaptionSegmentsByWords(
-          rawSegments,
-          preset.settings.wordsPerGroup,
-          language,
-          cleanFillers
-        )
-      );
       setStatusIsError(false);
       setStatusMessage(`Loaded custom preset "${preset.name}".`);
     },
-    [cleanFillers, language, rawSegments, segments, selectedSegmentId]
+    [hasGenerated, selectedSegmentIds]
   );
 
   const handleDeleteCustomPreset = useCallback(
@@ -673,47 +773,130 @@ export default function App() {
     [customPresets, selectedPresetId]
   );
 
-  const handleGenerateCaptions = useCallback(() => {
+  // ONLY Triggered by explicit Generate button click!
+  const handleGenerateCaptions = useCallback(async () => {
     if (transcribeTimerRef.current !== null) {
       window.clearTimeout(transcribeTimerRef.current);
+      transcribeTimerRef.current = null;
     }
+    transcribeAbortRef.current?.abort();
+
+    const seqFps = Number(detectedSequence.fps) > 0 ? Number(detectedSequence.fps) : 25;
+
+    if (sourceMode === "local_file") {
+      if (!localMediaFile) {
+        setStatusIsError(true);
+        setStatusMessage("Choose an audio or video file first to transcribe.");
+        return;
+      }
+      const controller = new AbortController();
+      transcribeAbortRef.current = controller;
+      setTranscribing(true);
+      setStatusIsError(false);
+      setProgress(25);
+      setStatusMessage("Extracting lightweight 16kHz mono audio...");
+
+      try {
+        const extracted = await extractLightweightMonoAudioBase64(localMediaFile);
+        setProgress(58);
+        setStatusMessage(`Transcribing via ${selectedModel}...`);
+
+        const res = await fetch("/api/transcribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            audioBase64: extracted.audioBase64,
+            mimeType: extracted.mimeType,
+            cleanFillers,
+            autoCodeSwitch,
+            aspectCategory: effectiveAspect,
+            maxLines: settings.maxLines,
+            pacingMode,
+            fps: seqFps,
+            model: selectedModel,
+            language,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || "Transcription failed.");
+        }
+
+        const nextSegs = assignMultiTrackLayers(
+          Array.isArray(data.segments) ? data.segments : []
+        );
+        setSegments(nextSegs);
+        setHasGenerated(true);
+        setClipOverrides({});
+        setSelectedSegmentIds([]);
+        setProgress(100);
+        setStatusIsError(false);
+        setStatusMessage(
+          `Transcribed ${nextSegs.length} adaptive ${LANG_LABELS[language]} clips (${seqFps}fps). Select any clip to adjust style individually.`
+        );
+        setTimelineAppliedMessage(
+          `Placed ${nextSegs.length} clips (${
+            nextSegs.some((s) => s.trackLayer === 1) ? "V+1 & V+2 Dual-Track" : "V+1"
+          }).`
+        );
+      } catch (err) {
+        if ((err as Error).name !== "AbortError") {
+          setStatusIsError(true);
+          setStatusMessage((err as Error).message || "Transcription failed.");
+          setProgress(0);
+        }
+      } finally {
+        setTranscribing(false);
+        transcribeAbortRef.current = null;
+      }
+      return;
+    }
+
     setTranscribing(true);
     setStatusIsError(false);
-    setProgress(45);
+    setProgress(48);
     setStatusMessage(
       `Extracting 16kHz mono audio (${LANG_LABELS[language]}) from ${SOURCE_LABELS[sourceMode]}...`
     );
 
     transcribeTimerRef.current = window.setTimeout(() => {
       transcribeTimerRef.current = null;
-      const nextRaw = SAMPLE_SEGMENTS_BY_LANG[language];
-      const chunked = chunkCaptionSegmentsByWords(
-        nextRaw,
-        settings.wordsPerGroup,
+      const paced = paceCaptionSegments(SAMPLE_SEGMENTS_BY_LANG[language], {
         language,
-        cleanFillers
-      );
-      setRawSegments(nextRaw);
-      setSegments(chunked);
+        cleanFillers,
+        aspectCategory: effectiveAspect,
+        maxLines: settings.maxLines,
+        pacingMode,
+        fps: seqFps,
+      });
+      setSegments(paced);
+      setHasGenerated(true);
       setClipOverrides({});
-      setSelectedSegmentId(null);
+      setSelectedSegmentIds([]);
       setTranscribing(false);
       setProgress(100);
       setStatusMessage(
-        `Generated ${chunked.length} ${LANG_LABELS[language]} chunks (${settings.wordsPerGroup}w/group) with Dual-Font English detection.`
+        `Generated ${paced.length} adaptive ${LANG_LABELS[language]} clips (${seqFps}fps) with Dual-Font & V+2 overlap routing.`
       );
       setTimelineAppliedMessage(
-        `Synced ${chunked.length} ${LANG_LABELS[language]} clips (${settings.fontFamily}${
-          language !== "en" ? ` + ${settings.englishFontFamily}` : ""
-        }) to Premiere Video Track.`
+        `Synced ${paced.length} ${LANG_LABELS[language]} clips (${settings.fontFamily}${
+          language !== "en" && autoCodeSwitch ? ` + ${settings.englishFontFamily}` : ""
+        }). Select a clip to style individually.`
       );
-    }, 350);
+    }, 320);
   }, [
+    autoCodeSwitch,
     cleanFillers,
+    detectedSequence.fps,
+    effectiveAspect,
     language,
+    localMediaFile,
+    pacingMode,
+    selectedModel,
     settings.englishFontFamily,
     settings.fontFamily,
-    settings.wordsPerGroup,
+    settings.maxLines,
     sourceMode,
   ]);
 
@@ -722,11 +905,43 @@ export default function App() {
       window.clearTimeout(transcribeTimerRef.current);
       transcribeTimerRef.current = null;
     }
+    transcribeAbortRef.current?.abort();
+    transcribeAbortRef.current = null;
     setTranscribing(false);
     setProgress(0);
     setStatusIsError(false);
     setStatusMessage("Cancelled.");
   }, []);
+
+  const handleUpdateSingleWord = useCallback(
+    (segId: string, wordIdx: number, nextWord: string) => {
+      setSegments((prev) =>
+        prev.map((seg) => {
+          if (seg.id !== segId) return seg;
+          const existingWords = Array.isArray(seg.words) ? seg.words : [];
+          if (existingWords.length > wordIdx) {
+            const nextWords = existingWords.map((w, idx) =>
+              idx === wordIdx ? { ...w, word: nextWord } : w
+            );
+            const cleanedText = nextWords
+              .map((w) => w.word.trim())
+              .filter(Boolean)
+              .join(" ");
+            return { ...seg, words: nextWords, text: cleanedText };
+          }
+          const tokens = seg.text.split(/\s+/).filter(Boolean);
+          if (wordIdx < tokens.length) {
+            tokens[wordIdx] = nextWord;
+          }
+          return { ...seg, text: tokens.join(" ").trim(), words: undefined };
+        })
+      );
+      setTimelineAppliedMessage(
+        "Word edited in place — existing clip styling & timestamps preserved."
+      );
+    },
+    []
+  );
 
   const handleExportSrt = useCallback(() => {
     const content = buildSrtString(
@@ -748,7 +963,15 @@ export default function App() {
 
   const handleExportJson = useCallback(() => {
     const payload = JSON.stringify(
-      { language, preset: selectedPresetId, settings, clipOverrides, segments },
+      {
+        language,
+        preset: selectedPresetId,
+        pacingMode,
+        autoCodeSwitch,
+        settings,
+        clipOverrides,
+        segments,
+      },
       null,
       2
     );
@@ -759,18 +982,33 @@ export default function App() {
     a.download = "VoXSinhala_backup.json";
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [clipOverrides, language, selectedPresetId, settings, segments]);
+  }, [
+    autoCodeSwitch,
+    clipOverrides,
+    language,
+    pacingMode,
+    selectedPresetId,
+    settings,
+    segments,
+  ]);
 
   const handleApplyToTimeline = useCallback(() => {
-    if (selectedSegmentId) {
-      const segIdx = segments.findIndex((s) => s.id === selectedSegmentId);
-      const eff = clipOverrides[selectedSegmentId]
-        ? { ...settings, ...clipOverrides[selectedSegmentId] }
+    if (hasGenerated && selectedSegmentIds.length === 0) {
+      setTimelineAppliedMessage(
+        "Select one or more clips first to update individually, or click 'Apply All'."
+      );
+      return;
+    }
+
+    if (selectedSegmentIds.length > 0) {
+      const primaryId = selectedSegmentIds[0];
+      const eff = clipOverrides[primaryId]
+        ? { ...settings, ...clipOverrides[primaryId] }
         : settings;
       setTimelineAppliedMessage(
-        `Updated Clip #${segIdx + 1} in place (${eff.fontFamily}${
-          language !== "en" ? ` + ${eff.englishFontFamily}` : ""
-        }, ${eff.fontSize}px) without regenerating or duplicating clips.`
+        `Updated ${selectedSegmentIds.length} selected clip(s) in place (${eff.fontFamily}${
+          language !== "en" && autoCodeSwitch ? ` + ${eff.englishFontFamily}` : ""
+        }, ${eff.fontSize}px) without regenerating words.`
       );
       window.setTimeout(() => setTimelineAppliedMessage(null), 5000);
       return;
@@ -781,39 +1019,44 @@ export default function App() {
       customPresets.find((p) => p.id === selectedPresetId)?.name ||
       "Custom";
     setTimelineAppliedMessage(
-      `Updated ${segments.length} ${LANG_LABELS[language]} clips in place (${presetName} · ${settings.fontFamily}${
-        language !== "en" ? ` + ${settings.englishFontFamily}` : ""
-      } ${settings.fontSize}px).`
+      `Applied ${segments.length} ${LANG_LABELS[language]} preview clips (${presetName} · ${settings.fontFamily}).`
     );
     window.setTimeout(() => setTimelineAppliedMessage(null), 5000);
   }, [
+    autoCodeSwitch,
     clipOverrides,
     customPresets,
+    hasGenerated,
     language,
-    segments,
+    segments.length,
     selectedPresetId,
-    selectedSegmentId,
+    selectedSegmentIds,
     settings,
   ]);
 
   return (
     <div className="relative min-h-screen bg-[#08090D] text-[#F2F4F8] py-6 px-3 flex items-start justify-center overflow-x-hidden">
-      {/* Ambient liquid light fields matching Vox_Logo violet + gold glow */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 overflow-hidden"
       >
         <div
           className="absolute -top-24 left-1/2 -translate-x-[65%] w-[460px] h-[460px] rounded-full blur-[120px] opacity-35"
-          style={{ background: "radial-gradient(circle, #7C3AED 0%, transparent 70%)" }}
+          style={{
+            background: "radial-gradient(circle, #7C3AED 0%, transparent 70%)",
+          }}
         />
         <div
           className="absolute top-32 left-1/2 -translate-x-[10%] w-[440px] h-[440px] rounded-full blur-[120px] opacity-25"
-          style={{ background: "radial-gradient(circle, #F59E0B 0%, transparent 70%)" }}
+          style={{
+            background: "radial-gradient(circle, #F59E0B 0%, transparent 70%)",
+          }}
         />
         <div
           className="absolute bottom-[-120px] left-1/2 -translate-x-1/2 w-[520px] h-[360px] rounded-full blur-[130px] opacity-25"
-          style={{ background: "radial-gradient(circle, #2563EB 0%, transparent 70%)" }}
+          style={{
+            background: "radial-gradient(circle, #2563EB 0%, transparent 70%)",
+          }}
         />
       </div>
 
@@ -821,6 +1064,7 @@ export default function App() {
         <PremierePanelInspector
           language={language}
           sourceMode={sourceMode}
+          localMediaFile={localMediaFile}
           premiereTarget={premiereTarget}
           selectedPresetId={selectedPresetId}
           settings={settings}
@@ -829,8 +1073,12 @@ export default function App() {
           loadedFonts={loadedFonts}
           segments={segments}
           cleanFillers={cleanFillers}
+          autoCodeSwitch={autoCodeSwitch}
+          pacingMode={pacingMode}
+          previewEnabled={previewEnabled}
+          hasGenerated={hasGenerated}
           customPresets={customPresets}
-          selectedSegmentId={selectedSegmentId}
+          selectedSegmentIds={selectedSegmentIds}
           clipOverrides={clipOverrides}
           aspectMode={aspectMode}
           detectedSequence={detectedSequence}
@@ -846,7 +1094,11 @@ export default function App() {
           timelineAppliedMessage={timelineAppliedMessage}
           onChangeLanguage={handleChangeLanguage}
           onChangeSourceMode={handleChangeSourceMode}
+          onSelectLocalMediaFile={setLocalMediaFile}
           onChangeAspectMode={setAspectMode}
+          onTogglePreviewEnabled={() => setPreviewEnabled((p) => !p)}
+          onToggleAutoCodeSwitch={() => setAutoCodeSwitch((a) => !a)}
+          onChangePacingMode={setPacingMode}
           onRefreshPremiereTarget={handleRefreshPremiereTarget}
           onScanLocalFonts={handleScanLocalFonts}
           onLoadFontFile={handleLoadFontFile}
@@ -857,42 +1109,31 @@ export default function App() {
           onTestConnection={handleTestConnection}
           onSelectPreset={handleSelectPreset}
           onUpdateSetting={handleUpdateSetting}
+          onApplyStyleToAllClips={handleApplyStyleToAllClips}
           onSaveCustomPreset={handleSaveCustomPreset}
           onLoadCustomPreset={handleLoadCustomPreset}
           onDeleteCustomPreset={handleDeleteCustomPreset}
-          onToggleCleanFillers={(nextVal) => {
-            setCleanFillers(nextVal);
-            setSegments(
-              chunkCaptionSegmentsByWords(
-                rawSegments,
-                settings.wordsPerGroup,
-                language,
-                nextVal
+          onToggleCleanFillers={setCleanFillers}
+          onSelectSegment={handleToggleSelectSegment}
+          onClearSelectedSegments={() => setSelectedSegmentIds([])}
+          onUpdateSegment={(id, patch) => {
+            setSegments((prev) =>
+              assignMultiTrackLayers(
+                prev.map((s) =>
+                  s.id === id ? { ...s, ...patch, words: undefined } : s
+                )
               )
             );
-          }}
-          onSelectSegment={setSelectedSegmentId}
-          onUpdateSegment={(id, patch) => {
-            setSegments((prev) => {
-              const updated = prev.map((s) =>
-                s.id === id ? { ...s, ...patch, words: undefined } : s
-              );
-              setRawSegments(updated);
-              return updated;
-            });
             setTimelineAppliedMessage(
-              "Text/timing edited — click 'Update Selected Clip In Place' to apply without regenerating."
+              "Clip edited in place — word content decoupled from styling."
             );
           }}
+          onUpdateSingleWord={handleUpdateSingleWord}
           onDeleteSegment={(id) => {
-            setSegments((prev) => {
-              const updated = prev.filter((s) => s.id !== id);
-              setRawSegments(updated);
-              return updated;
-            });
-            if (selectedSegmentId === id) {
-              setSelectedSegmentId(null);
-            }
+            setSegments((prev) =>
+              assignMultiTrackLayers(prev.filter((s) => s.id !== id))
+            );
+            setSelectedSegmentIds((prev) => prev.filter((item) => item !== id));
             setClipOverrides((prev) => {
               const copy = { ...prev };
               delete copy[id];
@@ -914,25 +1155,21 @@ export default function App() {
                 : language === "ta"
                 ? "பேச்சாளர் 1"
                 : "කථික 1";
-            const nextRaw = [
-              ...rawSegments,
-              {
-                id: `raw-${Date.now()}`,
-                start: Number((lastEnd + 0.15).toFixed(2)),
-                end: Number((lastEnd + 2.4).toFixed(2)),
-                speaker: defaultSpeaker,
-                text: defaultText,
-              },
-            ];
-            setRawSegments(nextRaw);
-            setSegments(
-              chunkCaptionSegmentsByWords(
-                nextRaw,
-                settings.wordsPerGroup,
-                language,
-                cleanFillers
-              )
+            const newId = `seg-${Date.now()}`;
+            setSegments((prev) =>
+              assignMultiTrackLayers([
+                ...prev,
+                {
+                  id: newId,
+                  start: Number((lastEnd + 0.15).toFixed(2)),
+                  end: Number((lastEnd + 2.4).toFixed(2)),
+                  speaker: defaultSpeaker,
+                  text: defaultText,
+                  trackLayer: 0,
+                },
+              ])
             );
+            setSelectedSegmentIds([newId]);
           }}
           onExportSrt={handleExportSrt}
           onExportJson={handleExportJson}

@@ -182,20 +182,70 @@ function encodeMono16BitWav(samples: Float32Array, sampleRate: number): ArrayBuf
   return buffer;
 }
 
-export function chunkCaptionSegmentsByWords(
+export function snapToFrame(seconds: number, fps = 25): number {
+  const safeFps = fps > 0 ? fps : 25;
+  const val = Math.max(0, Number(seconds) || 0);
+  return Number((Math.round(val * safeFps) / safeFps).toFixed(4));
+}
+
+function estimateWordVisualWeight(word: string): number {
+  const s = String(word || "").replace(/[\u200C\u200D]/g, "");
+  const stripped = s.replace(/[\u0DCA-\u0DDF\u0BBE-\u0BCD]/g, "");
+  return Math.max(1.5, stripped.length * 0.92);
+}
+
+export function assignMultiTrackLayers(segments: CaptionSegment[]): CaptionSegment[] {
+  let track0End = -1;
+  return (segments || []).map((seg) => {
+    const s = Math.max(0, Number(seg.start) || 0);
+    const e = Math.max(s + 0.12, Number(seg.end) || s + 0.5);
+    const layer: 0 | 1 = s < track0End - 0.008 ? 1 : 0;
+    if (layer === 0) {
+      track0End = e;
+    }
+    return { ...seg, trackLayer: layer };
+  });
+}
+
+export function paceCaptionSegments(
   rawSegments: CaptionSegment[],
-  wordsPerGroup: number,
-  language: CaptionLanguage = "si",
-  cleanFillers = true
+  options?: {
+    language?: CaptionLanguage;
+    cleanFillers?: boolean;
+    aspectCategory?: "16:9" | "9:16" | "1:1";
+    maxLines?: 1 | 2;
+    pacingMode?: "adaptive" | "tight" | "wide";
+    fps?: number;
+  }
 ): CaptionSegment[] {
-  const groupSize = Math.max(1, Math.min(12, Math.round(Number(wordsPerGroup) || 3)));
+  const language = options?.language || "si";
+  const cleanFillers = options?.cleanFillers !== false;
+  const aspectCategory = options?.aspectCategory || "16:9";
+  const maxLines = options?.maxLines === 1 ? 1 : 2;
+  const pacingMode = options?.pacingMode || "adaptive";
+  const fps = Number(options?.fps) > 0 ? Number(options?.fps) : 25;
+
+  let maxChars = aspectCategory === "9:16" ? 18 : aspectCategory === "1:1" ? 26 : 36;
+  let maxWords = aspectCategory === "9:16" ? 4 : aspectCategory === "1:1" ? 6 : 8;
+  if (maxLines === 1) {
+    maxChars = Math.round(maxChars * 0.72);
+    maxWords = Math.max(2, Math.round(maxWords * 0.65));
+  }
+  if (pacingMode === "tight") {
+    maxChars = Math.round(maxChars * 0.72);
+    maxWords = Math.max(2, maxWords - 2);
+  } else if (pacingMode === "wide") {
+    maxChars = Math.round(maxChars * 1.22);
+    maxWords += 2;
+  }
+
   const out: CaptionSegment[] = [];
   let counter = 1;
 
   for (const seg of rawSegments || []) {
     if (!seg) continue;
     const segStart = Math.max(0, Number(seg.start) || 0);
-    const segEnd = Math.max(segStart + 0.25, Number(seg.end) || segStart + 1.2);
+    const segEnd = Math.max(segStart + 0.2, Number(seg.end) || segStart + 1.2);
     const rawText = String(seg.text || "").trim();
     const cleaned = cleanFillers ? cleanCaptionFillerWords(rawText, language) : rawText;
     const tokens = cleaned.split(/\s+/).filter(Boolean);
@@ -218,7 +268,7 @@ export function chunkCaptionSegmentsByWords(
       if (cleanedWords.length === tokens.length) {
         let prevEnd = segStart;
         wordTimings = cleanedWords.map((w, wi) => {
-          const ws = Math.max(prevEnd, Math.min(segEnd, w.start));
+          const ws = Math.max(prevEnd, Math.min(segEnd - 0.05, w.start));
           const we =
             wi === cleanedWords.length - 1
               ? Math.max(ws + 0.08, segEnd)
@@ -226,8 +276,8 @@ export function chunkCaptionSegmentsByWords(
           prevEnd = we;
           return {
             word: tokens[wi],
-            start: Number(ws.toFixed(3)),
-            end: Number(we.toFixed(3)),
+            start: snapToFrame(ws, fps),
+            end: snapToFrame(we, fps),
           };
         });
       }
@@ -235,33 +285,73 @@ export function chunkCaptionSegmentsByWords(
 
     if (wordTimings.length !== tokens.length) {
       const totalDur = segEnd - segStart;
-      const weights = tokens.map((w) => Math.max(1, w.length) + 1.5);
+      const weights = tokens.map((w) => estimateWordVisualWeight(w) + 1.4);
       const sumWeights = weights.reduce((acc, v) => acc + v, 0) || 1;
       let cursor = segStart;
       wordTimings = tokens.map((word, idx) => {
         const share = (weights[idx] / sumWeights) * totalDur;
-        const wStart = Number(cursor.toFixed(3));
+        const wStart = snapToFrame(cursor, fps);
         cursor = idx === tokens.length - 1 ? segEnd : Math.min(segEnd, cursor + share);
-        const wEnd = Number(Math.max(wStart + 0.08, cursor).toFixed(3));
+        const wEnd = snapToFrame(Math.max(wStart + 0.08, cursor), fps);
         return { word, start: wStart, end: wEnd };
       });
     }
 
-    for (let i = 0; i < wordTimings.length; i += groupSize) {
-      const slice = wordTimings.slice(i, i + groupSize);
-      const chunkStart = Number(slice[0].start.toFixed(2));
-      const chunkEnd = Number(Math.max(chunkStart + 0.2, slice[slice.length - 1].end).toFixed(2));
+    let chunk: Array<{ word: string; start: number; end: number }> = [];
+    let chunkWeight = 0;
+
+    const flush = () => {
+      if (chunk.length === 0) return;
+      const cStart = snapToFrame(chunk[0].start, fps);
+      const cEnd = snapToFrame(Math.max(cStart + 0.16, chunk[chunk.length - 1].end), fps);
       out.push({
         id: `seg-${counter++}`,
-        start: chunkStart,
-        end: chunkEnd,
+        start: cStart,
+        end: cEnd,
         speaker: seg.speaker || "",
-        text: slice.map((w) => w.word).join(" "),
-        words: slice,
+        text: chunk.map((w) => w.word).join(" "),
+        words: [...chunk],
+        trackLayer: 0,
       });
+      chunk = [];
+      chunkWeight = 0;
+    };
+
+    for (const w of wordTimings) {
+      const wWeight = estimateWordVisualWeight(w.word) + (chunk.length > 0 ? 1 : 0);
+      if (chunk.length > 0) {
+        const prev = chunk[chunk.length - 1];
+        const pauseGap = w.start - prev.end;
+        const endsClause = /[.!?…෴]$/.test(prev.word);
+        const endsSoft = /[,;:]$/.test(prev.word) && chunk.length >= 2;
+        const exceeds = chunkWeight + wWeight > maxChars || chunk.length >= maxWords;
+        if (pauseGap >= 0.28 || endsClause || (endsSoft && chunkWeight >= maxChars * 0.55) || exceeds) {
+          flush();
+        }
+      }
+      chunk.push(w);
+      chunkWeight += wWeight;
     }
+    flush();
   }
 
-  return out;
+  out.sort((a, b) => a.start - b.start);
+  return assignMultiTrackLayers(out);
+}
+
+export function chunkCaptionSegmentsByWords(
+  rawSegments: CaptionSegment[],
+  _wordsPerGroup: number,
+  language: CaptionLanguage = "si",
+  cleanFillers = true
+): CaptionSegment[] {
+  return paceCaptionSegments(rawSegments, {
+    language,
+    cleanFillers,
+    aspectCategory: "16:9",
+    maxLines: 2,
+    pacingMode: "adaptive",
+    fps: 25,
+  });
 }
 

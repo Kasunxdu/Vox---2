@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   FolderOpen,
@@ -8,6 +10,7 @@ import {
   RefreshCw,
   Save,
   Trash2,
+  Upload,
 } from "lucide-react";
 import {
   AnimationStyle,
@@ -17,6 +20,7 @@ import {
   CaptionSegment,
   CaptionStyleSettings,
   CustomUserPreset,
+  PacingMode,
   PresetClipOverride,
   ScreenPosition,
   SequenceGeometry,
@@ -27,6 +31,7 @@ import { GeminiModelOption } from "../data/models";
 import { TranscriptEditor } from "./TranscriptEditor";
 import { LivePreviewMonitor } from "./LivePreviewMonitor";
 import {
+  getFmDisplayAlias,
   isFmLegacyFont,
   splitMixedScriptRuns,
 } from "../utils/sinhalaFmConverter";
@@ -41,6 +46,7 @@ export interface PremiereTargetInfo {
 interface PremierePanelInspectorProps {
   language: CaptionLanguage;
   sourceMode: AudioSourceMode;
+  localMediaFile: File | null;
   premiereTarget: PremiereTargetInfo;
   selectedPresetId: string;
   settings: CaptionStyleSettings;
@@ -49,8 +55,12 @@ interface PremierePanelInspectorProps {
   loadedFonts: Set<string>;
   segments: CaptionSegment[];
   cleanFillers: boolean;
+  autoCodeSwitch: boolean;
+  pacingMode: PacingMode;
+  previewEnabled: boolean;
+  hasGenerated: boolean;
   customPresets: CustomUserPreset[];
-  selectedSegmentId: string | null;
+  selectedSegmentIds: string[];
   clipOverrides: Record<string, PresetClipOverride>;
   aspectMode: AspectRatioMode;
   detectedSequence: SequenceGeometry;
@@ -66,7 +76,11 @@ interface PremierePanelInspectorProps {
   timelineAppliedMessage: string | null;
   onChangeLanguage: (lang: CaptionLanguage) => void;
   onChangeSourceMode: (mode: AudioSourceMode) => void;
+  onSelectLocalMediaFile: (file: File | null) => void;
   onChangeAspectMode: (mode: AspectRatioMode) => void;
+  onTogglePreviewEnabled: () => void;
+  onToggleAutoCodeSwitch: () => void;
+  onChangePacingMode: (mode: PacingMode) => void;
   onRefreshPremiereTarget: () => void;
   onScanLocalFonts: () => void;
   onLoadFontFile: (file: File) => void;
@@ -80,12 +94,15 @@ interface PremierePanelInspectorProps {
     key: K,
     val: CaptionStyleSettings[K]
   ) => void;
+  onApplyStyleToAllClips: () => void;
   onSaveCustomPreset: (name: string) => void;
   onLoadCustomPreset: (preset: CustomUserPreset) => void;
   onDeleteCustomPreset: (id: string) => void;
   onToggleCleanFillers: (val: boolean) => void;
-  onSelectSegment: (id: string | null) => void;
+  onSelectSegment: (id: string, multi?: boolean) => void;
+  onClearSelectedSegments: () => void;
   onUpdateSegment: (id: string, patch: Partial<CaptionSegment>) => void;
+  onUpdateSingleWord: (segId: string, wordIdx: number, nextWord: string) => void;
   onDeleteSegment: (id: string) => void;
   onAddSegment: () => void;
   onExportSrt: () => void;
@@ -131,9 +148,84 @@ const AccordionSection: React.FC<AccordionSectionProps> = ({
   );
 };
 
+interface LiquidColorPillProps {
+  label: string;
+  value: string;
+  onChange: (hex: string) => void;
+}
+
+const LiquidColorPill: React.FC<LiquidColorPillProps> = ({
+  label,
+  value,
+  onChange,
+}) => {
+  const normalized = /^#[0-9A-Fa-f]{6}$/.test(value) ? value : "#FFFFFF";
+  return (
+    <label className="lg-color-pill">
+      <span className="text-[11px] text-white/85 truncate">{label}</span>
+      <span className="flex items-center gap-1.5 shrink-0">
+        <span className="font-mono-tabular text-[10px] text-white/60 uppercase">
+          {normalized}
+        </span>
+        <span
+          className="lg-color-orb"
+          style={{
+            backgroundColor: normalized,
+            boxShadow: `0 0 12px ${normalized}55`,
+          }}
+        />
+      </span>
+      <input
+        type="color"
+        value={normalized}
+        onChange={(e) => onChange(e.target.value)}
+        className="absolute inset-0 opacity-0 w-full h-full cursor-pointer"
+        aria-label={label}
+      />
+    </label>
+  );
+};
+
+interface LiquidRangeProps {
+  min: number;
+  max: number;
+  step?: number;
+  value: number;
+  onChange: (value: number) => void;
+  ariaLabel: string;
+}
+
+const LiquidRange: React.FC<LiquidRangeProps> = ({
+  min,
+  max,
+  step = 1,
+  value,
+  onChange,
+  ariaLabel,
+}) => {
+  const span = max - min || 1;
+  const pct = Math.min(100, Math.max(0, ((value - min) / span) * 100));
+  return (
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+      style={{
+        background: `linear-gradient(90deg, rgba(96,165,250,0.85) ${pct}%, rgba(255,255,255,0.14) ${pct}%)`,
+      }}
+      className="lg-range"
+      aria-label={ariaLabel}
+    />
+  );
+};
+
 export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   language,
   sourceMode,
+  localMediaFile,
   premiereTarget,
   selectedPresetId,
   settings,
@@ -142,8 +234,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   loadedFonts,
   segments,
   cleanFillers,
+  autoCodeSwitch,
+  pacingMode,
+  previewEnabled,
+  hasGenerated,
   customPresets,
-  selectedSegmentId,
+  selectedSegmentIds,
   clipOverrides,
   aspectMode,
   detectedSequence,
@@ -159,7 +255,11 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   timelineAppliedMessage,
   onChangeLanguage,
   onChangeSourceMode,
+  onSelectLocalMediaFile,
   onChangeAspectMode,
+  onTogglePreviewEnabled,
+  onToggleAutoCodeSwitch,
+  onChangePacingMode,
   onRefreshPremiereTarget,
   onScanLocalFonts,
   onLoadFontFile,
@@ -170,12 +270,15 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   onTestConnection,
   onSelectPreset,
   onUpdateSetting,
+  onApplyStyleToAllClips,
   onSaveCustomPreset,
   onLoadCustomPreset,
   onDeleteCustomPreset,
   onToggleCleanFillers,
   onSelectSegment,
+  onClearSelectedSegments,
   onUpdateSegment,
+  onUpdateSingleWord,
   onDeleteSegment,
   onAddSegment,
   onExportSrt,
@@ -187,9 +290,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
   const [customModelDraft, setCustomModelDraft] = useState("");
   const [newPresetName, setNewPresetName] = useState("");
   const fontFileRef = useRef<HTMLInputElement>(null);
+  const localMediaRef = useRef<HTMLInputElement>(null);
 
-  const activeOverride = selectedSegmentId
-    ? clipOverrides[selectedSegmentId]
+  const primarySelectedId =
+    selectedSegmentIds.length > 0 ? selectedSegmentIds[0] : null;
+  const activeOverride = primarySelectedId
+    ? clipOverrides[primarySelectedId]
     : undefined;
   const effectiveSettings: CaptionStyleSettings = useMemo(
     () => (activeOverride ? { ...settings, ...activeOverride } : settings),
@@ -218,7 +324,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
       ? "Tamil Caption Font"
       : language === "en"
       ? "English Caption Font"
-      : "Sinhala Font (FM Default)";
+      : "Sinhala Font (FM Primary)";
 
   const generateLabel =
     language === "en"
@@ -227,16 +333,25 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
       ? "Generate Tamil Captions"
       : "Generate Sinhala Captions";
 
-  const selectedSegmentIndex = selectedSegmentId
-    ? segments.findIndex((s) => s.id === selectedSegmentId)
-    : -1;
+  const selectedIndices = useMemo(
+    () =>
+      selectedSegmentIds
+        .map((id) => segments.findIndex((s) => s.id === id))
+        .filter((i) => i >= 0)
+        .map((i) => `#${i + 1}`),
+    [selectedSegmentIds, segments]
+  );
+
+  const seqFps = Number(detectedSequence.fps) > 0 ? Number(detectedSequence.fps) : 25;
+  const syncOffsetMs = Number(effectiveSettings.syncOffsetMs) || 0;
+  const syncOffsetFrames = Math.round((syncOffsetMs / 1000) * seqFps);
 
   const isFmPrimary =
     language === "si" && isFmLegacyFont(effectiveSettings.fontFamily);
 
   return (
-    <div className="liquid-glass-shell w-full max-w-[496px] mx-auto rounded-3xl flex flex-col overflow-hidden">
-      {/* Liquid Glass Header with Untouched Brand PNG Logo */}
+    <div className="liquid-glass-shell w-full max-w-[504px] mx-auto rounded-3xl flex flex-col overflow-hidden">
+      {/* Liquid Glass Header */}
       <header className="bg-white/[0.04] border-b border-white/[0.10] px-4 py-3 flex items-center justify-between gap-3 shrink-0">
         <div className="w-[225px] sm:w-[255px] h-[60px] overflow-hidden flex items-center justify-center shrink-0">
           <img
@@ -276,84 +391,89 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
           </div>
         )}
 
-        {/* 1. Audio Source & Transcription */}
-        <AccordionSection title="Audio Source & Transcription" rightLabel="16kHz Mono">
-          {/* Language Selector (Sinhala / English / Tamil) */}
+        {/* 1. Audio Source & Transcription (Generate Button Only) */}
+        <AccordionSection
+          title="Audio Source & Transcription"
+          rightLabel="Generate Only"
+        >
+          {/* Language Selector */}
           <div className="flex items-center gap-2">
             <span className="text-[11px] text-white/65 shrink-0">Language</span>
             <div className="flex-1 grid grid-cols-3 gap-1 bg-black/30 p-1 border border-white/[0.08] rounded-xl">
-              <button
-                type="button"
-                onClick={() => onChangeLanguage("si")}
-                className={`py-1 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
-                  language === "si"
-                    ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                    : "text-white/55 hover:text-white"
-                }`}
-              >
-                සිංහල
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLanguage("en")}
-                className={`py-1 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
-                  language === "en"
-                    ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                    : "text-white/55 hover:text-white"
-                }`}
-              >
-                English
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLanguage("ta")}
-                className={`py-1 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
-                  language === "ta"
-                    ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                    : "text-white/55 hover:text-white"
-                }`}
-              >
-                தமிழ்
-              </button>
+              {(["si", "en", "ta"] as CaptionLanguage[]).map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  onClick={() => onChangeLanguage(lang)}
+                  className={`py-1 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
+                    language === lang
+                      ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
+                      : "text-white/55 hover:text-white"
+                  }`}
+                >
+                  {lang === "si" ? "සිංහල" : lang === "ta" ? "தமிழ்" : "English"}
+                </button>
+              ))}
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1 bg-black/30 p-1 border border-white/[0.08] rounded-xl">
-            <button
-              type="button"
-              onClick={() => onChangeSourceMode("selected_clips")}
-              className={`py-1.5 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
-                sourceMode === "selected_clips"
-                  ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                  : "text-white/55 hover:text-white"
-              }`}
-            >
-              Selected Clips
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeSourceMode("selected_sequence")}
-              className={`py-1.5 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
-                sourceMode === "selected_sequence"
-                  ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                  : "text-white/55 hover:text-white"
-              }`}
-            >
-              Selected Sequence
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeSourceMode("in_out_range")}
-              className={`py-1.5 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
-                sourceMode === "in_out_range"
-                  ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
-                  : "text-white/55 hover:text-white"
-              }`}
-            >
-              In-Out Range
-            </button>
+          {/* Audio Source Mode */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-black/30 p-1 border border-white/[0.08] rounded-xl">
+            {(
+              [
+                { id: "selected_clips", label: "Clips" },
+                { id: "selected_sequence", label: "Sequence" },
+                { id: "in_out_range", label: "In-Out" },
+                { id: "local_file", label: "Local File" },
+              ] as Array<{ id: AudioSourceMode; label: string }>
+            ).map((src) => (
+              <button
+                key={src.id}
+                type="button"
+                onClick={() => onChangeSourceMode(src.id)}
+                className={`py-1.5 px-2 rounded-lg text-[10.5px] transition-all whitespace-nowrap ${
+                  sourceMode === src.id
+                    ? "bg-white/[0.16] text-white font-semibold shadow-[inset_0_1px_0_rgba(255,255,255,0.28)]"
+                    : "text-white/55 hover:text-white"
+                }`}
+              >
+                {src.label}
+              </button>
+            ))}
           </div>
 
+          {sourceMode === "local_file" && (
+            <div className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 bg-black/25 border border-white/[0.10]">
+              <input
+                ref={localMediaRef}
+                type="file"
+                accept="audio/*,video/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null;
+                  onSelectLocalMediaFile(file);
+                }}
+              />
+              <span className="text-[10.5px] text-white/75 truncate">
+                {localMediaFile
+                  ? `${localMediaFile.name} (${Math.max(
+                      1,
+                      Math.round(localMediaFile.size / 1024)
+                    )} KB)`
+                  : "Pick an audio/video file for Gemini transcription"}
+              </span>
+              <button
+                type="button"
+                onClick={() => localMediaRef.current?.click()}
+                className="liquid-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] text-white shrink-0 whitespace-nowrap"
+              >
+                <Upload className="w-3 h-3" />
+                Choose File
+              </button>
+            </div>
+          )}
+
+          {/* Premiere Target Context */}
           <div
             className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 bg-black/25 border ${
               premiereTarget.status === "warn"
@@ -363,15 +483,11 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
           >
             <div className="min-w-0 flex flex-col gap-0.5">
               <div className="flex items-center gap-1.5">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    premiereTarget.status === "warn"
-                      ? "bg-amber-400"
-                      : premiereTarget.hostConnected
-                      ? "bg-emerald-400"
-                      : "bg-[#60A5FA]"
-                  }`}
-                />
+                {premiereTarget.status === "warn" ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#93C5FD] shrink-0" />
+                )}
                 <span className="text-[10px] font-semibold text-white/90 truncate">
                   {premiereTarget.label}
                 </span>
@@ -390,9 +506,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             </button>
           </div>
 
+          {/* Model + Adaptive Pacing */}
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-[11px] text-white/65 shrink-0">Gemini Model</label>
+              <label className="text-[11px] text-white/65 shrink-0">
+                Gemini Model
+              </label>
               <select
                 value={selectedModel}
                 onChange={(e) => onChangeModel(e.target.value)}
@@ -404,6 +523,29 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                     {m.label}
                   </option>
                 ))}
+              </select>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-[11px] text-white/65 shrink-0">
+                Word Pacing
+              </label>
+              <select
+                value={pacingMode}
+                onChange={(e) =>
+                  onChangePacingMode(e.target.value as PacingMode)
+                }
+                className="flex-1 bg-black/30 border border-white/[0.12] rounded-xl px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-white/30"
+                aria-label="Adaptive Word Pacing"
+              >
+                <option value="adaptive" className="bg-[#14161D]">
+                  Adaptive (Speech + Frame Space)
+                </option>
+                <option value="tight" className="bg-[#14161D]">
+                  Tight (Short / Vertical Punch)
+                </option>
+                <option value="wide" className="bg-[#14161D]">
+                  Wide (Relaxed Clauses)
+                </option>
               </select>
             </div>
             <div className="flex items-center gap-1.5">
@@ -418,7 +560,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                     setCustomModelDraft("");
                   }
                 }}
-                placeholder="Add model (e.g. models/gemini-3.5-flash-lite)"
+                placeholder="Add model (e.g. gemini-3.5-flash-lite)"
                 className="flex-1 min-w-0 bg-black/30 border border-white/[0.12] rounded-xl px-2.5 py-1 text-[10.5px] text-white placeholder:text-white/35 focus:outline-none focus:border-white/30"
                 aria-label="Custom Gemini Model"
               />
@@ -436,6 +578,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             </div>
           </div>
 
+          {/* Explicit Generate Button */}
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -475,9 +618,11 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
         <AccordionSection
           title="Live Preview Monitor"
           rightLabel={
-            aspectMode === "auto"
-              ? `Auto · ${detectedSequence.aspect}`
-              : aspectMode
+            previewEnabled
+              ? aspectMode === "auto"
+                ? `Auto · ${detectedSequence.aspect}`
+                : aspectMode
+              : "Paused"
           }
           defaultOpen={true}
         >
@@ -485,18 +630,66 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             language={language}
             segments={segments}
             cleanFillers={cleanFillers}
+            autoCodeSwitch={autoCodeSwitch}
+            previewEnabled={previewEnabled}
             settings={settings}
             selectedPresetId={selectedPresetId}
             clipOverrides={clipOverrides}
-            selectedSegmentId={selectedSegmentId}
+            selectedSegmentIds={selectedSegmentIds}
             aspectMode={aspectMode}
             detectedSequence={detectedSequence}
             loadedFonts={loadedFonts}
+            onTogglePreviewEnabled={onTogglePreviewEnabled}
             onChangeAspectMode={onChangeAspectMode}
-            onClearSelectedSegment={() => onSelectSegment(null)}
+            onClearSelectedSegments={onClearSelectedSegments}
             onSelectSegment={onSelectSegment}
           />
         </AccordionSection>
+
+        {/* Selected-Clip-Only Guard Banner (Always clear before Presets & Styling) */}
+        {hasGenerated && (
+          <div
+            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-2xl border text-[10.5px] ${
+              selectedIndices.length > 0
+                ? "bg-[#3B82F6]/15 border-[#60A5FA]/45 text-blue-100"
+                : "bg-amber-500/12 border-amber-400/35 text-amber-100"
+            }`}
+          >
+            <span className="flex items-center gap-1.5 min-w-0">
+              {selectedIndices.length > 0 ? (
+                <Layers className="w-3.5 h-3.5 text-[#93C5FD] shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              )}
+              <span className="truncate">
+                {selectedIndices.length > 0
+                  ? `Updating Clip${selectedIndices.length > 1 ? "s" : ""} ${selectedIndices.join(
+                      ", "
+                    )} only (no sequence overwrite)`
+                  : "Select clip(s) below or on timeline to edit individually"}
+              </span>
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              {selectedIndices.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearSelectedSegments}
+                  className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[10px] text-white"
+                >
+                  Deselect
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onApplyStyleToAllClips}
+                className="px-2 py-0.5 rounded-full bg-white/12 hover:bg-white/22 text-[10px] text-white whitespace-nowrap"
+                title="Explicitly apply current style across all placed clips"
+              >
+                Apply All
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* 3. 10 Visual Caption Style Presets */}
         <AccordionSection title="Caption Style Presets (10)" defaultOpen={true}>
@@ -537,7 +730,11 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   >
                     {(preset.sampleWordsByLang[language] || preset.sampleWords).map(
                       (w, wi) => {
-                        const runs = splitMixedScriptRuns(w, language);
+                        const runs = splitMixedScriptRuns(
+                          w,
+                          language,
+                          autoCodeSwitch
+                        );
                         return (
                           <span
                             key={wi}
@@ -561,8 +758,8 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                                   : undefined,
                               borderRadius: "4px",
                               textShadow:
-                                preset.settings.glowIntensity > 50
-                                  ? `0 0 8px ${preset.settings.highlightColor}`
+                                preset.settings.glowIntensity > 45
+                                  ? `0 0 ${Math.min(10, preset.settings.glowRadius)}px ${preset.settings.highlightColor}99`
                                   : undefined,
                             }}
                           >
@@ -590,7 +787,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                     <span className="flex items-center gap-1 shrink-0">
                       {language === "si" && isFmLegacyFont(presetPrimaryFont) && (
                         <span className="text-[8.5px] px-1 py-0.2 rounded bg-white/[0.07] text-white/60">
-                          {presetPrimaryFont}
+                          {getFmDisplayAlias(presetPrimaryFont)}
                         </span>
                       )}
                       {active && <Check className="w-3.5 h-3.5 text-[#93C5FD]" />}
@@ -602,34 +799,18 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
           </div>
         </AccordionSection>
 
-        {/* 4. Font, Typography & Colors (Dual-Font + FM Legacy Primary) */}
+        {/* 4. Font, Typography & Colors (Dual-Font + FM Legacy Primary + Liquid Glass Swatches) */}
         <AccordionSection
           title="Font, Typography & Colors"
           rightLabel={
-            selectedSegmentIndex >= 0
-              ? `Clip #${selectedSegmentIndex + 1} In-Place`
+            selectedIndices.length > 0
+              ? `Clip ${selectedIndices.join(",")} Only`
               : scannedFontCount > 0
               ? `${scannedFontCount} PC fonts`
               : "Dual-Font"
           }
           defaultOpen={true}
         >
-          {selectedSegmentIndex >= 0 && (
-            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#3B82F6]/15 border border-[#60A5FA]/40 text-[10.5px] text-blue-100">
-              <span className="flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-[#93C5FD]" />
-                Style edits apply to Clip #{selectedSegmentIndex + 1} only
-              </span>
-              <button
-                type="button"
-                onClick={() => onSelectSegment(null)}
-                className="text-[10px] underline text-white/85 hover:text-white"
-              >
-                Switch to All
-              </button>
-            </div>
-          )}
-
           {language === "si" && (
             <div
               className={`px-2.5 py-1.5 rounded-xl border text-[10px] leading-snug ${
@@ -640,14 +821,20 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             >
               {isFmPrimary ? (
                 <>
-                  <strong>FM Legacy Primary ({effectiveSettings.fontFamily}):</strong>{" "}
-                  Sinhala captions automatically encode via Unicode → FM glyphs on timeline export, while English words route to{" "}
-                  <strong>{effectiveSettings.englishFontFamily || "Segoe UI"}</strong>.
+                  <strong>
+                    FM Legacy Primary ({effectiveSettings.fontFamily}):
+                  </strong>{" "}
+                  Sinhala tokens map to FM glyphs cleanly while English words use{" "}
+                  <strong>
+                    {effectiveSettings.englishFontFamily || "Segoe UI"}
+                  </strong>
+                  .
                 </>
               ) : (
                 <>
-                  Using Unicode Sinhala font (<strong>{effectiveSettings.fontFamily}</strong>). Select{" "}
-                  <strong>FM Basuru</strong> / <strong>FM Abhaya</strong> at the top of the list for legacy FM typography.
+                  Using Unicode font (<strong>{effectiveSettings.fontFamily}</strong>
+                  ). Select <strong>FMBasuru</strong> / <strong>FMAbhaya</strong>{" "}
+                  at the top of the list for primary FM typography.
                 </>
               )}
             </div>
@@ -675,7 +862,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
               >
                 {availableFonts.map((f) => (
                   <option key={f} value={f} className="bg-[#14161D]">
-                    {f}
+                    {isFmLegacyFont(f) ? `${f} (${getFmDisplayAlias(f)})` : f}
                   </option>
                 ))}
                 {!availableFonts.includes(effectiveSettings.fontFamily) && (
@@ -717,7 +904,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
               <div className="flex gap-1.5">
                 <input
                   type="text"
-                  placeholder="e.g. FM Basuru"
+                  placeholder="e.g. FMBasuru"
                   value={customFontInput}
                   onChange={(e) => setCustomFontInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -744,20 +931,31 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
               </div>
             </div>
 
-            {/* Dedicated English Words Font Selector (Dual-Font Code Switching) */}
+            {/* Dedicated English Words Font + Auto Code-Switch Toggle */}
             <div className="flex flex-col gap-1">
               <div className="flex items-center justify-between gap-1">
                 <label className="text-[10.5px] text-[#93C5FD]">
                   English Words Font
                 </label>
-                <span className="text-[9px] text-white/45">Auto-detected Latin</span>
+                <button
+                  type="button"
+                  onClick={onToggleAutoCodeSwitch}
+                  className={`px-2 py-0.5 rounded-full text-[9px] border transition-colors whitespace-nowrap ${
+                    autoCodeSwitch
+                      ? "bg-[#3B82F6]/25 border-[#60A5FA]/50 text-blue-100"
+                      : "bg-white/[0.06] border-white/[0.12] text-white/55"
+                  }`}
+                >
+                  Auto Code-Switch: {autoCodeSwitch ? "ON" : "OFF"}
+                </button>
               </div>
               <select
                 value={effectiveSettings.englishFontFamily || "Segoe UI"}
                 onChange={(e) =>
                   onUpdateSetting("englishFontFamily", e.target.value)
                 }
-                className="bg-black/30 border border-[#60A5FA]/35 rounded-xl px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-[#60A5FA]"
+                disabled={!autoCodeSwitch && language !== "en"}
+                className="bg-black/30 border border-[#60A5FA]/35 rounded-xl px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-[#60A5FA] disabled:opacity-45"
               >
                 {englishFontList.map((f) => (
                   <option key={f} value={f} className="bg-[#14161D]">
@@ -807,6 +1005,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
               </div>
             </div>
 
+            {/* Font Size & Stroke Thickness */}
             <div className="flex flex-col gap-1">
               <div className="flex justify-between text-[10.5px] text-white/60">
                 <span>Font Size</span>
@@ -814,99 +1013,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   {effectiveSettings.fontSize}px
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={20}
                 max={96}
                 value={effectiveSettings.fontSize}
-                onChange={(e) =>
-                  onUpdateSetting("fontSize", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <div className="flex justify-between text-[10.5px] text-white/60">
-                <span>Words / Group</span>
-                <span className="font-mono-tabular text-[#93C5FD]">
-                  {effectiveSettings.wordsPerGroup}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={8}
-                value={effectiveSettings.wordsPerGroup}
-                onChange={(e) =>
-                  onUpdateSetting("wordsPerGroup", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between bg-black/25 border border-white/[0.10] rounded-xl px-3 py-1.5">
-              <span className="text-[11px] text-white/85">Text Color</span>
-              <input
-                type="color"
-                value={effectiveSettings.textColor}
-                onChange={(e) => onUpdateSetting("textColor", e.target.value)}
-                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between bg-black/25 border border-white/[0.10] rounded-xl px-3 py-1.5">
-              <span className="text-[11px] text-white/85">Highlight / Glow</span>
-              <input
-                type="color"
-                value={effectiveSettings.highlightColor}
-                onChange={(e) =>
-                  onUpdateSetting("highlightColor", e.target.value)
-                }
-                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between bg-black/25 border border-white/[0.10] rounded-xl px-3 py-1.5">
-              <span className="text-[11px] text-white/85">Base Tint</span>
-              <input
-                type="color"
-                value={effectiveSettings.baseTintColor}
-                onChange={(e) =>
-                  onUpdateSetting("baseTintColor", e.target.value)
-                }
-                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex items-center justify-between bg-black/25 border border-white/[0.10] rounded-xl px-3 py-1.5">
-              <span className="text-[11px] text-white/85">Stroke Color</span>
-              <input
-                type="color"
-                value={effectiveSettings.strokeColor}
-                onChange={(e) =>
-                  onUpdateSetting("strokeColor", e.target.value)
-                }
-                className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <div className="flex justify-between text-[10.5px] text-white/60">
-                <span>Base Tint Opacity</span>
-                <span className="font-mono-tabular text-[#93C5FD]">
-                  {effectiveSettings.baseTintOpacity}%
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={effectiveSettings.baseTintOpacity}
-                onChange={(e) =>
-                  onUpdateSetting("baseTintOpacity", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("fontSize", v)}
+                ariaLabel="Font Size"
               />
             </div>
 
@@ -917,22 +1029,57 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   {effectiveSettings.strokeWidth}px
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={0}
                 max={10}
                 value={effectiveSettings.strokeWidth}
-                onChange={(e) =>
-                  onUpdateSetting("strokeWidth", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("strokeWidth", v)}
+                ariaLabel="Stroke Thickness"
+              />
+            </div>
+
+            {/* Liquid Glass Color Swatch Pills (No Default OS Boxes) */}
+            <LiquidColorPill
+              label="Text Color"
+              value={effectiveSettings.textColor}
+              onChange={(hex) => onUpdateSetting("textColor", hex)}
+            />
+            <LiquidColorPill
+              label="Highlight / Glow"
+              value={effectiveSettings.highlightColor}
+              onChange={(hex) => onUpdateSetting("highlightColor", hex)}
+            />
+            <LiquidColorPill
+              label="Base Tint"
+              value={effectiveSettings.baseTintColor}
+              onChange={(hex) => onUpdateSetting("baseTintColor", hex)}
+            />
+            <LiquidColorPill
+              label="Stroke Color"
+              value={effectiveSettings.strokeColor}
+              onChange={(hex) => onUpdateSetting("strokeColor", hex)}
+            />
+
+            <div className="flex flex-col gap-1 sm:col-span-2">
+              <div className="flex justify-between text-[10.5px] text-white/60">
+                <span>Base Tint Opacity</span>
+                <span className="font-mono-tabular text-[#93C5FD]">
+                  {effectiveSettings.baseTintOpacity}%
+                </span>
+              </div>
+              <LiquidRange
+                min={0}
+                max={100}
+                value={effectiveSettings.baseTintOpacity}
+                onChange={(v) => onUpdateSetting("baseTintOpacity", v)}
+                ariaLabel="Base Tint Opacity"
               />
             </div>
           </div>
         </AccordionSection>
 
-        {/* 5. Drop Shadow & Advanced Glow */}
-        <AccordionSection title="Drop Shadow & Advanced Glow" defaultOpen={false}>
+        {/* 5. Drop Shadow & Smooth Optical Glow */}
+        <AccordionSection title="Drop Shadow & Smooth Glow" defaultOpen={false}>
           <label className="inline-flex items-center justify-between text-[11px] text-white/90 cursor-pointer">
             <span>Enable Drop Shadow</span>
             <input
@@ -941,7 +1088,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
               onChange={(e) =>
                 onUpdateSetting("dropShadowEnabled", e.target.checked)
               }
-              className="accent-[#60A5FA]"
+              className="lg-switch"
             />
           </label>
 
@@ -953,15 +1100,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   {effectiveSettings.glowIntensity}%
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={0}
                 max={100}
                 value={effectiveSettings.glowIntensity}
-                onChange={(e) =>
-                  onUpdateSetting("glowIntensity", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("glowIntensity", v)}
+                ariaLabel="Glow Intensity"
               />
             </div>
 
@@ -972,15 +1116,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   {effectiveSettings.glowRadius}px
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={0}
                 max={40}
                 value={effectiveSettings.glowRadius}
-                onChange={(e) =>
-                  onUpdateSetting("glowRadius", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("glowRadius", v)}
+                ariaLabel="Glow Radius"
               />
             </div>
 
@@ -991,31 +1132,22 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   {effectiveSettings.glowSpread}%
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={0}
                 max={100}
                 value={effectiveSettings.glowSpread}
-                onChange={(e) =>
-                  onUpdateSetting("glowSpread", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("glowSpread", v)}
+                ariaLabel="Glow Spread"
               />
             </div>
 
             {effectiveSettings.dropShadowEnabled && (
               <>
-                <div className="flex items-center justify-between bg-black/25 border border-white/[0.10] rounded-xl px-3 py-1.5">
-                  <span className="text-[11px] text-white/85">Shadow Color</span>
-                  <input
-                    type="color"
-                    value={effectiveSettings.shadowColor}
-                    onChange={(e) =>
-                      onUpdateSetting("shadowColor", e.target.value)
-                    }
-                    className="w-6 h-5 bg-transparent border-0 cursor-pointer"
-                  />
-                </div>
+                <LiquidColorPill
+                  label="Shadow Color"
+                  value={effectiveSettings.shadowColor}
+                  onChange={(hex) => onUpdateSetting("shadowColor", hex)}
+                />
 
                 <div className="flex flex-col gap-1">
                   <div className="flex justify-between text-[10.5px] text-white/60">
@@ -1024,15 +1156,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                       {effectiveSettings.shadowAngle}°
                     </span>
                   </div>
-                  <input
-                    type="range"
+                  <LiquidRange
                     min={0}
                     max={360}
                     value={effectiveSettings.shadowAngle}
-                    onChange={(e) =>
-                      onUpdateSetting("shadowAngle", Number(e.target.value))
-                    }
-                    className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                    onChange={(v) => onUpdateSetting("shadowAngle", v)}
+                    ariaLabel="Shadow Angle"
                   />
                 </div>
 
@@ -1043,15 +1172,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                       {effectiveSettings.shadowDistance}px
                     </span>
                   </div>
-                  <input
-                    type="range"
+                  <LiquidRange
                     min={0}
                     max={30}
                     value={effectiveSettings.shadowDistance}
-                    onChange={(e) =>
-                      onUpdateSetting("shadowDistance", Number(e.target.value))
-                    }
-                    className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                    onChange={(v) => onUpdateSetting("shadowDistance", v)}
+                    ariaLabel="Shadow Distance"
                   />
                 </div>
 
@@ -1062,15 +1188,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                       {effectiveSettings.shadowBlur}px
                     </span>
                   </div>
-                  <input
-                    type="range"
+                  <LiquidRange
                     min={0}
                     max={40}
                     value={effectiveSettings.shadowBlur}
-                    onChange={(e) =>
-                      onUpdateSetting("shadowBlur", Number(e.target.value))
-                    }
-                    className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                    onChange={(v) => onUpdateSetting("shadowBlur", v)}
+                    ariaLabel="Shadow Blur"
                   />
                 </div>
 
@@ -1081,15 +1204,12 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                       {effectiveSettings.shadowOpacity}%
                     </span>
                   </div>
-                  <input
-                    type="range"
+                  <LiquidRange
                     min={0}
                     max={100}
                     value={effectiveSettings.shadowOpacity}
-                    onChange={(e) =>
-                      onUpdateSetting("shadowOpacity", Number(e.target.value))
-                    }
-                    className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                    onChange={(v) => onUpdateSetting("shadowOpacity", v)}
+                    ariaLabel="Shadow Opacity"
                   />
                 </div>
               </>
@@ -1097,8 +1217,8 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
           </div>
         </AccordionSection>
 
-        {/* 6. Animation, Timing & Position */}
-        <AccordionSection title="Animation, Timing & Position" defaultOpen={false}>
+        {/* 6. Animation, Frame Sync & Position */}
+        <AccordionSection title="Animation, Sync & Position" defaultOpen={false}>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div className="flex flex-col gap-1">
               <label className="text-[10.5px] text-white/60">Animation</label>
@@ -1113,7 +1233,7 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                 className="bg-black/30 border border-white/[0.12] rounded-xl px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:border-white/30"
               >
                 <option value="glow-highlight" className="bg-[#14161D]">
-                  Glow Highlight
+                  Word-by-Word Glow
                 </option>
                 <option value="pop" className="bg-[#14161D]">
                   Pop
@@ -1137,37 +1257,50 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
                   {effectiveSettings.animationSpeed.toFixed(2)}x
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={0.5}
                 max={2.0}
                 step={0.05}
                 value={effectiveSettings.animationSpeed}
-                onChange={(e) =>
-                  onUpdateSetting("animationSpeed", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("animationSpeed", v)}
+                ariaLabel="Animation Speed"
               />
             </div>
 
             <div className="flex flex-col gap-1 sm:col-span-2">
               <div className="flex justify-between text-[10.5px] text-white/60">
-                <span>Timing Offset</span>
+                <span>Frame Sync Offset (±ms / frames)</span>
+                <span className="font-mono-tabular text-[#93C5FD]">
+                  {syncOffsetMs >= 0 ? "+" : ""}
+                  {syncOffsetMs}ms ({syncOffsetFrames >= 0 ? "+" : ""}
+                  {syncOffsetFrames}f @ {seqFps}fps)
+                </span>
+              </div>
+              <LiquidRange
+                min={-250}
+                max={250}
+                step={10}
+                value={syncOffsetMs}
+                onChange={(v) => onUpdateSetting("syncOffsetMs", v)}
+                ariaLabel="Frame Sync Offset"
+              />
+            </div>
+
+            <div className="flex flex-col gap-1 sm:col-span-2">
+              <div className="flex justify-between text-[10.5px] text-white/60">
+                <span>Clip Timing Shift</span>
                 <span className="font-mono-tabular text-[#93C5FD]">
                   {effectiveSettings.timingOffset >= 0 ? "+" : ""}
                   {effectiveSettings.timingOffset.toFixed(2)}s
                 </span>
               </div>
-              <input
-                type="range"
+              <LiquidRange
                 min={-2.0}
                 max={2.0}
                 step={0.05}
                 value={effectiveSettings.timingOffset}
-                onChange={(e) =>
-                  onUpdateSetting("timingOffset", Number(e.target.value))
-                }
-                className="accent-[#60A5FA] h-1.5 cursor-pointer"
+                onChange={(v) => onUpdateSetting("timingOffset", v)}
+                ariaLabel="Timing Offset"
               />
             </div>
 
@@ -1193,12 +1326,17 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             </div>
 
             <div className="flex flex-col gap-1">
-              <label className="text-[10.5px] text-white/60">Align &amp; Lines</label>
+              <label className="text-[10.5px] text-white/60">
+                Align &amp; Lines
+              </label>
               <div className="grid grid-cols-2 gap-1.5">
                 <select
                   value={effectiveSettings.alignment}
                   onChange={(e) =>
-                    onUpdateSetting("alignment", e.target.value as TextAlignment)
+                    onUpdateSetting(
+                      "alignment",
+                      e.target.value as TextAlignment
+                    )
                   }
                   className="bg-black/30 border border-white/[0.12] rounded-xl px-2 py-1.5 text-[11px] text-white focus:outline-none focus:border-white/30"
                 >
@@ -1298,28 +1436,32 @@ export const PremierePanelInspector: React.FC<PremierePanelInspectorProps> = ({
             </div>
           ) : (
             <p className="text-[10.5px] text-white/55">
-              Save your current font, dual-font pairing, glow, and shadow settings for reuse.
+              Save your current FM font, dual-font pairing, smooth glow, and shadow settings for reuse.
             </p>
           )}
         </AccordionSection>
 
-        {/* 8. Editable Transcripts & Apply In Place */}
+        {/* 8. Editable Transcripts & Words (No Re-Generation) */}
         <AccordionSection
           title="Captions & In-Place Timeline Sync"
-          rightLabel={`${segments.length} lines`}
+          rightLabel={`${segments.length} clips`}
           defaultOpen={true}
         >
           <TranscriptEditor
             language={language}
             segments={segments}
             cleanFillers={cleanFillers}
+            autoCodeSwitch={autoCodeSwitch}
             timingOffset={effectiveSettings.timingOffset}
-            selectedSegmentId={selectedSegmentId}
+            fps={seqFps}
+            hasGenerated={hasGenerated}
+            selectedSegmentIds={selectedSegmentIds}
             clipOverrides={clipOverrides}
             timelineAppliedMessage={timelineAppliedMessage}
             onToggleCleanFillers={onToggleCleanFillers}
             onSelectSegment={onSelectSegment}
             onUpdateSegment={onUpdateSegment}
+            onUpdateSingleWord={onUpdateSingleWord}
             onDeleteSegment={onDeleteSegment}
             onAddSegment={onAddSegment}
             onExportSrt={onExportSrt}

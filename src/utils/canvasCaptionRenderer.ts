@@ -8,8 +8,10 @@ import {
 import { cleanCaptionFillerWords, hexToRgba } from "./captions";
 import {
   containsSinhala,
+  getFmDisplayAlias,
   isFmLegacyFont,
   splitMixedScriptRuns,
+  toPostScriptName,
   unicodeToFm,
 } from "./sinhalaFmConverter";
 
@@ -64,13 +66,18 @@ export function resolveDualFonts(
   fontSizePx: number,
   loadedFonts?: Set<string>
 ): DualFontResolution {
-  const primaryFamily =
+  const rawPrimary =
     settings.fontFamily ||
     (language === "ta"
       ? "Noto Sans Tamil"
       : language === "en"
       ? "Segoe UI"
-      : "FM Basuru");
+      : "FMBasuru");
+  const primaryFamily =
+    language === "si" && isFmLegacyFont(rawPrimary)
+      ? toPostScriptName(rawPrimary)
+      : rawPrimary;
+  const primaryAlias = getFmDisplayAlias(primaryFamily);
   const englishFamily =
     settings.englishFontFamily ||
     (language === "en" ? primaryFamily : "Segoe UI") ||
@@ -78,18 +85,19 @@ export function resolveDualFonts(
 
   const wantsFm = language === "si" && isFmLegacyFont(primaryFamily);
   const fmFontAvailable = wantsFm
-    ? isFontAvailableInBrowser(primaryFamily, loadedFonts)
+    ? isFontAvailableInBrowser(primaryFamily, loadedFonts) ||
+      isFontAvailableInBrowser(primaryAlias, loadedFonts)
     : false;
   const useFmEncoding = wantsFm && fmFontAvailable;
 
   const safePrimary = primaryFamily.replace(/'/g, "\\'");
+  const safeAlias = primaryAlias.replace(/'/g, "\\'");
   const safeEnglish = englishFamily.replace(/'/g, "\\'");
 
-  // Avoid passing FM ASCII glyphs into Unicode fonts when the user's FM font file is not yet loaded in browser
   const primaryCanvasFont =
     wantsFm && !fmFontAvailable
       ? `700 ${fontSizePx}px 'Abhaya Libre', 'Noto Sans Sinhala', 'Nirmala UI', sans-serif`
-      : `700 ${fontSizePx}px '${safePrimary}', 'Noto Sans Sinhala', 'Noto Sans Tamil', 'Nirmala UI', 'Segoe UI', sans-serif`;
+      : `700 ${fontSizePx}px '${safePrimary}', '${safeAlias}', 'Noto Sans Sinhala', 'Noto Sans Tamil', 'Nirmala UI', 'Segoe UI', sans-serif`;
 
   const englishCanvasFont = `700 ${fontSizePx}px '${safeEnglish}', 'Segoe UI', 'Inter', 'Arial', sans-serif`;
 
@@ -207,6 +215,34 @@ export function getPreviewCanvasDimensions(aspect: DetectedSequenceAspect): {
   return { width: 960, height: 540 };
 }
 
+function computeWordGlowEnvelope(
+  wordObj: WordTiming,
+  localTimeSec: number | null,
+  isForcedActive: boolean
+): number {
+  if (isForcedActive) return 1;
+  if (localTimeSec === null) return 0;
+  const s = Number(wordObj.start) || 0;
+  const e = Math.max(s + 0.08, Number(wordObj.end) || s + 0.25);
+  if (localTimeSec < s - 0.04 || localTimeSec > e + 0.06) return 0;
+  if (localTimeSec >= s && localTimeSec <= e) {
+    const dur = e - s;
+    const attack = Math.min(0.06, dur * 0.28);
+    const release = Math.min(0.07, dur * 0.25);
+    if (localTimeSec - s < attack && attack > 0) {
+      return 0.45 + 0.55 * ((localTimeSec - s) / attack);
+    }
+    if (e - localTimeSec < release && release > 0) {
+      return 0.55 + 0.45 * ((e - localTimeSec) / release);
+    }
+    return 1;
+  }
+  if (localTimeSec < s) {
+    return Math.max(0, 1 - (s - localTimeSec) / 0.04) * 0.45;
+  }
+  return Math.max(0, 1 - (localTimeSec - e) / 0.06) * 0.55;
+}
+
 export function drawCaptionPreviewFrame(
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
@@ -217,6 +253,8 @@ export function drawCaptionPreviewFrame(
     words: WordTiming[];
     activeWordIdx: number;
     visibleCount: number;
+    localTimeSec?: number;
+    autoCodeSwitch?: boolean;
     loadedFonts?: Set<string>;
     previewScale?: number;
     previewOffsetY?: number;
@@ -225,6 +263,9 @@ export function drawCaptionPreviewFrame(
 ): DualFontResolution | null {
   const { settings: s, language, presetId, words, activeWordIdx, visibleCount } =
     options;
+  const autoCodeSwitch = options.autoCodeSwitch !== false;
+  const localTimeSec =
+    typeof options.localTimeSec === "number" ? options.localTimeSec : null;
   const W = canvas.width;
   const H = canvas.height;
   ctx.clearRect(0, 0, W, H);
@@ -246,7 +287,7 @@ export function drawCaptionPreviewFrame(
   const spaceW = ctx.measureText(" ").width;
 
   const measuredWords: LaidOutWord[] = drawWords.map((wObj) => {
-    const rawRuns = splitMixedScriptRuns(wObj.word, language);
+    const rawRuns = splitMixedScriptRuns(wObj.word, language, autoCodeSwitch);
     let totalW = 0;
     const runs: PreparedRun[] = rawRuns.map((r) => {
       const useEng = Boolean(r.isEnglish || language === "en");
@@ -346,7 +387,7 @@ export function drawCaptionPreviewFrame(
   const isEmphasisZoom = presetId === "emphasis-zoom";
   const strokePx = Math.max(0, (Number(s.strokeWidth) || 0) * fontScale * 1.45);
   const glowIntensity = Math.max(0, Math.min(100, Number(s.glowIntensity) || 0));
-  const glowRadius = Math.max(0, Number(s.glowRadius) || 0) * fontScale * 1.25;
+  const glowRadius = Math.max(0, Number(s.glowRadius) || 0) * fontScale * 1.1;
   const glowSpread = Math.max(0, Number(s.glowSpread) || 0);
 
   interface WordDraw {
@@ -355,6 +396,7 @@ export function drawCaptionPreviewFrame(
     x: number;
     y: number;
     isActive: boolean;
+    glowStrength: number;
   }
 
   const wordDraws: WordDraw[] = [];
@@ -369,17 +411,27 @@ export function drawCaptionPreviewFrame(
     const cy = topY + lineIdx * lineHeight + lineHeight / 2;
     lm.items.forEach((item) => {
       const idx = runningIdx++;
+      const isForcedActive = activeWordIdx === idx;
+      const envelope =
+        localTimeSec !== null
+          ? computeWordGlowEnvelope(item.word, localTimeSec, isForcedActive)
+          : isForcedActive
+          ? 1
+          : 0;
+      const ambientRatio =
+        activeWordIdx === -1 && s.animationStyle === "glow-highlight" ? 0.35 : 0.14;
       wordDraws.push({
         runs: item.runs,
         width: item.width,
         x: lineStartX + (item.offsetX || 0),
         y: cy,
-        isActive: activeWordIdx === idx,
+        isActive: isForcedActive || envelope >= 0.45,
+        glowStrength: Math.max(envelope, ambientRatio),
       });
     });
   });
 
-  // Pass 1: Box Highlight, Drop Shadow, Glow & Stroke
+  // Pass 1: Box Highlight, Drop Shadow, Smooth Multi-Pass Optical Glow & Crisp Stroke
   wordDraws.forEach((wd) => {
     ctx.save();
     if (wd.isActive && isEmphasisZoom) {
@@ -411,7 +463,7 @@ export function drawCaptionPreviewFrame(
       const dist = (Number(s.shadowDistance) || 0) * fontScale * 1.25;
       ctx.save();
       ctx.shadowColor = hexToRgba(s.shadowColor || "#000000", s.shadowOpacity);
-      ctx.shadowBlur = (Number(s.shadowBlur) || 0) * fontScale * 1.25;
+      ctx.shadowBlur = (Number(s.shadowBlur) || 0) * fontScale * 1.2;
       ctx.shadowOffsetX = Math.cos(rad) * dist;
       ctx.shadowOffsetY = Math.sin(rad) * dist;
       ctx.fillStyle =
@@ -422,27 +474,37 @@ export function drawCaptionPreviewFrame(
       ctx.restore();
     }
 
-    const applyGlow =
-      glowIntensity > 0 &&
-      glowRadius > 0 &&
-      (wd.isActive ||
-        activeWordIdx === -1 ||
-        s.animationStyle === "glow-highlight");
-    if (applyGlow) {
-      const alpha = wd.isActive
-        ? glowIntensity
-        : Math.round(glowIntensity * 0.35);
-      ctx.save();
-      ctx.shadowColor = hexToRgba(s.highlightColor || "#FACC15", alpha);
-      ctx.shadowBlur = glowRadius + (glowSpread / 100) * (18 * fontScale);
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 0;
-      ctx.fillStyle =
-        wd.isActive && !isBoxHighlight
-          ? s.highlightColor || "#FACC15"
-          : s.textColor || "#FFFFFF";
-      drawRunsFill(ctx, wd.runs, wd.x, wd.y);
-      ctx.restore();
+    if (glowIntensity > 0 && glowRadius > 0 && wd.glowStrength > 0.02) {
+      const normInt = (glowIntensity / 100) * wd.glowStrength;
+      const spreadBoost = 1 + (Math.max(0, Math.min(100, glowSpread)) / 100) * 0.85;
+      const glowColor = s.highlightColor || "#FACC15";
+      const gFill =
+        wd.isActive && !isBoxHighlight ? glowColor : s.textColor || "#FFFFFF";
+      const passes = [
+        {
+          blur: Math.max(1.5, glowRadius * 0.32),
+          alpha: Math.min(48, Math.round(normInt * 36)),
+        },
+        {
+          blur: Math.max(3, glowRadius * 0.72 * spreadBoost * 0.78),
+          alpha: Math.min(34, Math.round(normInt * 24)),
+        },
+        {
+          blur: Math.max(5, glowRadius * 1.15 * spreadBoost),
+          alpha: Math.min(20, Math.round(normInt * 14)),
+        },
+      ];
+      for (const p of passes) {
+        if (p.alpha <= 0) continue;
+        ctx.save();
+        ctx.shadowColor = hexToRgba(glowColor, p.alpha);
+        ctx.shadowBlur = p.blur;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = hexToRgba(gFill, Math.min(35, p.alpha + 6));
+        drawRunsFill(ctx, wd.runs, wd.x, wd.y);
+        ctx.restore();
+      }
     }
 
     if (strokePx > 0) {
